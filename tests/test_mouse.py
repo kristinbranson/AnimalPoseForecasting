@@ -279,6 +279,34 @@ def test_clean_sequence_tracks():
     assert np.allclose(X800, X, atol=CM_PER_PX, equal_nan=True)
 
 
+def test_outliers_are_removed_and_filled():
+    """ With remove_outliers, a keypoint that jumps away from the body for two frames and back is replaced by
+    a straight line across them, and a mouse walking steadily, or turning its head, is left alone. """
+    from mousellm.config import CM_PER_PX
+    n_frames = 30
+    xy = np.zeros((n_frames, 1, N_KEYPOINTS, 2))
+    xy[..., 0] = 150 + np.arange(N_KEYPOINTS) * 3 + 2. * np.arange(n_frames)[:, None, None]    # walking in x
+    xy[..., 1] = 250.
+    nose = keypointnames.index('nose')
+    xy[:, 0, nose, 1] += 4 * np.sin(np.arange(n_frames) / 4)           # the head swinging, about 0.5 cm
+    kp = np.round(xy[..., ::-1]).astype(np.int32)                      # (y, x)
+    glitched = kp.copy()
+    tail_tip = keypointnames.index('tail_tip')
+    glitched[12:14, 0, tail_tip, 0] += 40                               # 5.5 cm off, for two frames
+    X, _, stats = convert_mabe22.clean_sequence(kp, 512, first_id=0, remove_outliers=True)
+    X0, _, _ = convert_mabe22.clean_sequence(kp, 512, first_id=0)
+    assert stats['n_keypoints_outliers'] == 0 and np.array_equal(X, X0)
+    Xg, _, stats = convert_mabe22.clean_sequence(glitched, 512, first_id=0, remove_outliers=True)
+    assert stats['n_keypoints_outliers'] == 2 and stats['n_keypoints_filled'] == 2
+    assert np.abs(Xg - X).max() < 1.5 * CM_PER_PX
+    # next to 4 missing frames, the gap would be too long to fill, so the glitch is kept, and the frames stay
+    # tracked
+    glitched[14:18, 0, tail_tip] = 0
+    _, ids_kept, stats = convert_mabe22.clean_sequence(glitched, 512, first_id=0, remove_outliers=True)
+    _, ids_raw, _ = convert_mabe22.clean_sequence(glitched, 512, first_id=0)
+    assert stats['n_keypoints_outliers'] == 0 and np.array_equal(ids_kept, ids_raw)
+
+
 def test_animate_pose_writes_a_video():
     """ mousellm.simulation.animate_pose saves one video frame per track frame, skipping NaN keypoints. """
     import os
