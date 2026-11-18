@@ -278,7 +278,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--stats', nargs='+', default=[])
     p.add_argument('--add', action='store_true', help="add BadTracking to the split files and write combined.npz")
-    p.add_argument('--split_dir', default=SPLIT_DIR)
+    # required, so that the default can't rewrite someone else's split files by accident
+    p.add_argument('--split_dir', required=True, help=f'the split files to add BadTracking to (e.g. {SPLIT_DIR})')
     args = p.parse_args()
     for path in args.stats:
         print_stats(path)
