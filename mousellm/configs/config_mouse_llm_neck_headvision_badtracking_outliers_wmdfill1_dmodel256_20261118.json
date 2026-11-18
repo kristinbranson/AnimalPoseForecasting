@@ -1,0 +1,137 @@
+{
+    "_comment": "As config_mouse_llm_neck_headvision_badtracking_dmodel256_without_bins_20261118.json, Eyrun Eyjolfsdottir's setup, but on the mabe22-mouse-cleaned-outliers-wmdfill1 cleaned data (outliers removed, and whole-mouse dropouts filled only if 1 frame long), resplit into MABe22's splits.  With bin edges from optimal binning of its training data.  From her config:  MABe22 mouse triplets (round-1 pose files), with the neck_headvision feature set: body frame at the neck (heading tail base to neck); vision of the other mice and of the walls from the head point, facing the nose, with the other mice projected from all keypoints but the tail middle and tip; touch from all keypoints but neck and center to the other mice's nose, ears, paws and tail; signed distance to the nearest wall per keypoint.  Otherwise as Adam Taylor's config_mouse_llm_bodycentric_wallvision_poseonly_dmodel256_20261116.json (d_model 256, contextl 256, 4-GPU linear learning-rate scaling with 4 warmup epochs).  Settings not here are in mousellm/config_mouse_llm_default.json.",
+
+    "animal": "mouse",
+
+    "_comment_mouse_feature_set": "Eyrun's features of 2026-11-18 (mousellm.config.FEATURE_SETS)",
+    "mouse_feature_set": "neck_headvision",
+
+    "_comment_datadir": "the resplit data of mabe22-mouse-cleaned-outliers-wmdfill1, MABe22's round-1 splits with BadTracking labels (sandbox/mouse_mabe22_splits.py, sandbox/mouse_bad_tracking.py --add; runs/2026-11-18-mouse-clean-outliers-wmdfill1): train on combined = usertrain + testtrain, validate on test1; test2 is held out for evaluating simulation and the final probe scores",
+    "datadir": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse-cleaned-outliers-wmdfill1-mabe22-splits/round1",
+    "intrainfilestr": "combined.npz",
+    "invalfilestr": "test1.npz",
+
+    "_comment_output_categories": "no loss (and no bin fitting) on motion targets that involve a badly tracked frame",
+    "output_categories": ["BadTracking==0"],
+
+    "_comment_bin_edges_absolute": "from optimal binning of its training data, combined.npz (UserTrain + SubmissionTrain), with BadTracking frames left out, runs/2026-11-18-mouse-binning-outliers-wmdfill1 (LSF job 155551873)",
+    "bin_edges_absolute": {
+        "0": [
+            -5.43504667,
+            -3.417038,
+            -1.85859616,
+            -1.22799808,
+            -0.83016971,
+            -0.64121172,
+            -0.47785213,
+            -0.37408413,
+            -0.27790232,
+            -0.20233935,
+            -0.12479727,
+            -0.03386545,
+            0.00818621,
+            0.13035631,
+            0.280769,
+            0.44778605,
+            0.63834645,
+            0.81005769,
+            0.98173902,
+            1.17701486,
+            1.41166868,
+            1.67862601,
+            2.02019448,
+            2.54618276,
+            4.25485521,
+            7.17824745
+        ],
+        "1": [
+            -5.03051853,
+            -3.37096242,
+            -1.92696285,
+            -1.32137251,
+            -0.915382545,
+            -0.637018362,
+            -0.480939983,
+            -0.373024576,
+            -0.278689857,
+            -0.198473621,
+            -0.138794583,
+            -0.0902201506,
+            -0.000112024447,
+            0.0405354877,
+            0.0882144422,
+            0.129317002,
+            0.203461665,
+            0.283742997,
+            0.394593652,
+            0.55541276,
+            0.70890768,
+            1.00394699,
+            1.32852292,
+            1.80660534,
+            3.37096242,
+            4.72087097
+        ],
+        "2": [
+            -1.56848001,
+            -1.51132938,
+            -0.74492376,
+            -0.4231108,
+            -0.29939545,
+            -0.20769013,
+            -0.14483319,
+            -0.10808526,
+            -0.07798578,
+            -0.05556361,
+            -0.04140859,
+            -0.0269813,
+            -0.01012037,
+            0.00340037,
+            0.02623382,
+            0.04008332,
+            0.05648167,
+            0.07683443,
+            0.10437067,
+            0.14216179,
+            0.19594265,
+            0.26805477,
+            0.41364653,
+            0.74607129,
+            1.5108935,
+            1.56423521
+        ]
+    },
+
+    "_comment_d_model": "embedding dimension, smaller than the default 2048",
+    "d_model": 256,
+
+    "lr_gpu_scaling": "linear",
+    "num_warmup_epochs": 4,
+
+    "_comment_niterplot": "no debug plots during training, which slow it down",
+    "niterplot": 1e100,
+
+    "_comment_obs_embedding": "wall vision is embedded as the other mice's vision is; wall_distance gets the default fully connected embedding",
+    "obs_embedding_types": {
+        "pose": "conv1d_time",
+        "othermice_vision": "conv2d",
+        "othermice_touch": "conv1d_time",
+        "wall_vision": "conv2d"
+    },
+    "obs_embedding_params": {
+        "pose": {
+            "channels": [32, 64, 128]
+        },
+        "othermice_touch": {
+            "channels": [128, 256, 512]
+        },
+        "othermice_vision": {
+            "channels": [8, 16, 32]
+        },
+        "wall_vision": {
+            "channels": [8, 16, 32]
+        }
+    },
+
+    "model_nickname": "neck_headvision_badtracking_outliers_wmdfill1_dmodel256_20261118"
+}
