@@ -307,6 +307,23 @@ def test_outliers_are_removed_and_filled():
     assert stats['n_keypoints_outliers'] == 0 and np.array_equal(ids_kept, ids_raw)
 
 
+def test_only_short_wmds_are_filled():
+    """ With max_wmd_fill_n_frames_maybe=1, a 1-frame whole-mouse dropout is filled, but a 3-frame one is left as
+    untracked frames, though a 3-frame gap in one keypoint is still filled. """
+    n_frames = 30
+    xy = np.zeros((n_frames, 1, N_KEYPOINTS, 2))
+    xy[..., 0] = 150 + np.arange(N_KEYPOINTS) * 3 + np.arange(n_frames)[:, None, None]
+    xy[..., 1] = 250.
+    kp = np.round(xy[..., ::-1]).astype(np.int32)                      # (y, x)
+    kp[5, 0] = 0                                                       # a 1-frame WMD
+    kp[12:15, 0] = 0                                                   # a 3-frame WMD
+    kp[20:23, 0, keypointnames.index('nose')] = 0                      # a 3-frame gap in the nose
+    _, ids, _ = convert_mabe22.clean_sequence(kp, 512, first_id=0, max_wmd_fill_n_frames_maybe=1)
+    assert ids[5, 0] >= 0 and np.all(ids[12:15, 0] == -1) and np.all(ids[20:23, 0] >= 0)
+    _, ids, _ = convert_mabe22.clean_sequence(kp, 512, first_id=0)
+    assert np.all(ids[:, 0] >= 0)
+
+
 def test_animate_pose_writes_a_video():
     """ mousellm.simulation.animate_pose saves one video frame per track frame, skipping NaN keypoints. """
     import os

@@ -17,7 +17,8 @@ each sequence and mouse, it:
   median over OUTLIER_HALF_WINDOW_N_FRAMES frames on either side, relative to the body (a Hampel filter;
   remove_outliers_bang), if the next step can fill it in,
 - fills gaps of up to MAX_GAP_N_FRAMES frames in each keypoint by linear interpolation, if the keypoint
-  moves no more than MAX_STEP_PX across the gap,
+  moves no more than MAX_STEP_PX across the gap, but with --max-wmd-fill-n-frames N, not gaps that overlap a
+  whole-mouse dropout (WMD, a run of frames with all of the mouse's keypoints missing) longer than N frames,
 - counts a frame as tracked if all the mouse's keypoints are then present,
 - starts a new track where the center keypoint jumps more than MAX_STEP_PX in one frame, which is faster
   than a mouse runs, so is an identity swap or a tracking error, or where the heading, from the tail base
@@ -82,16 +83,26 @@ def nan_runs(isnan: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return np.nonzero(d == 1)[0], np.nonzero(d == -1)[0]
 
 
-def fill_short_gaps_bang(x: np.ndarray) -> int:
+def is_gap_fillable(x: np.ndarray, s: int, e: int, unfillable_maybe: np.ndarray | None = None) -> bool:
+    """ Whether fill_short_gaps_bang fills the gap of frames [s, e) in one keypoint's track, x, (n_frames, 2):
+    if it is at most MAX_GAP_N_FRAMES frames long, between tracked frames, the keypoint moves at most MAX_STEP_PX
+    across it, and none of its frames is unfillable_maybe, (n_frames,) bool, if given. """
+    if s == 0 or e == len(x) or e - s > MAX_GAP_N_FRAMES:
+        return False
+    if unfillable_maybe is not None and unfillable_maybe[s:e].any():
+        return False
+    return bool(np.linalg.norm(x[e] - x[s - 1]) <= MAX_STEP_PX)
+
+
+def fill_short_gaps_bang(x: np.ndarray, unfillable_maybe: np.ndarray | None = None) -> int:
     """ Fills the gaps in one keypoint's track, x, (n_frames, 2) with NaNs where missing, that are at most
-    MAX_GAP_N_FRAMES frames long, are between tracked frames, and across which the keypoint moves at most
-    MAX_STEP_PX, by linear interpolation, in place.  Returns the number of frames filled. """
+    MAX_GAP_N_FRAMES frames long, are between tracked frames, across which the keypoint moves at most
+    MAX_STEP_PX, and that have no frame that is unfillable_maybe, (n_frames,) bool, if given, by linear
+    interpolation, in place.  Returns the number of frames filled. """
     starts, ends = nan_runs(np.isnan(x[:, 0]))
     n_filled = 0
     for s, e in zip(starts, ends):
-        if s == 0 or e == len(x) or e - s > MAX_GAP_N_FRAMES:
-            continue
-        if np.linalg.norm(x[e] - x[s - 1]) > MAX_STEP_PX:
+        if not is_gap_fillable(x, s, e, unfillable_maybe):
             continue
         w = (np.arange(s, e) - (s - 1))[:, None] / (e - (s - 1))
         x[s:e] = (1 - w) * x[s - 1] + w * x[e]
@@ -99,14 +110,15 @@ def fill_short_gaps_bang(x: np.ndarray) -> int:
     return n_filled
 
 
-def remove_outliers_bang(xy: np.ndarray) -> int:
+def remove_outliers_bang(xy: np.ndarray, unfillable_maybe: np.ndarray | None = None) -> int:
     """ Sets to NaN, in place, each keypoint of xy, (n_frames, n_mice, n_keypoints, 2) 512-frame pixels with
     NaNs where missing, that is more than OUTLIER_MAX_DEVIATION_CM from its median over the
     OUTLIER_HALF_WINDOW_N_FRAMES frames on either side (and itself), with positions relative to the body, the
     median of the OUTLIER_BODY_KPNAMES keypoints.  A window needs more than half its frames present to find
     outliers.  Only outliers that fill_short_gaps_bang can then fill in are removed: one whose gap, with any
     missing frames next to it, would be too long to fill or at an end is kept, since removing it would leave
-    the frame untracked and break the track.  Returns the number of keypoints removed. """
+    the frame untracked and break the track.  unfillable_maybe, (n_frames, n_mice) bool, if given, is passed on
+    to fill_short_gaps_bang for each mouse.  Returns the number of keypoints removed. """
     h = OUTLIER_HALF_WINDOW_N_FRAMES
     body_idx = [keypointnames.index(k) for k in OUTLIER_BODY_KPNAMES]
     with warnings.catch_warnings():
@@ -128,16 +140,27 @@ def remove_outliers_bang(xy: np.ndarray) -> int:
         for s, e in zip(*nan_runs(isnan)):
             if not isoutlier[s:e, m, k].any():
                 continue
-            # as fill_short_gaps_bang decides
-            if s == 0 or e == n_frames or e - s > MAX_GAP_N_FRAMES or np.linalg.norm(x[e] - x[s - 1]) > MAX_STEP_PX:
+            if not is_gap_fillable(x, s, e, None if unfillable_maybe is None else unfillable_maybe[:, m]):
                 continue
             x[s:e][isoutlier[s:e, m, k]] = np.nan
             n_removed += int(isoutlier[s:e, m, k].sum())
     return n_removed
 
 
-def clean_sequence(kp: np.ndarray, frame_size_px: int, first_id: int, remove_outliers: bool = False) \
-        -> tuple[np.ndarray, np.ndarray, dict]:
+def long_wmd_frames(missing: np.ndarray, max_wmd_fill_n_frames: int) -> np.ndarray:
+    """ The frames of whole-mouse dropouts (WMDs) longer than max_wmd_fill_n_frames, (n_frames, n_mice) bool,
+    from missing, (n_frames, n_mice, n_keypoints) bool, whether each keypoint is missing. """
+    wmd = missing.all(axis=-1)
+    out = np.zeros_like(wmd)
+    for m in range(wmd.shape[1]):
+        for s, e in zip(*nan_runs(wmd[:, m])):
+            if e - s > max_wmd_fill_n_frames:
+                out[s:e, m] = True
+    return out
+
+
+def clean_sequence(kp: np.ndarray, frame_size_px: int, first_id: int, remove_outliers: bool = False,
+                   max_wmd_fill_n_frames_maybe: int | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
     """ Cleans one MABe22 sequence's keypoints and splits each mouse's frames into tracks.
 
     Args:
@@ -145,6 +168,8 @@ def clean_sequence(kp: np.ndarray, frame_size_px: int, first_id: int, remove_out
         frame_size_px: the size of the frame kp's pixels are in.
         first_id: the id to give the sequence's first track.
         remove_outliers: whether to remove outlying keypoints (remove_outliers_bang) before filling gaps.
+        max_wmd_fill_n_frames_maybe: if not None, gaps that overlap a whole-mouse dropout longer than this many
+            frames aren't filled.
 
     Returns:
         X: (n_keypoints, 2, n_frames, n_mice) float32 (x, y) positions in cm, NaN where untracked.
@@ -156,11 +181,14 @@ def clean_sequence(kp: np.ndarray, frame_size_px: int, first_id: int, remove_out
     xy[missing] = np.nan
     xy *= FRAME_SIZE_PX / frame_size_px
     n_frames, n_mice, n_kpts, _ = xy.shape
+    unfillable_maybe = None if max_wmd_fill_n_frames_maybe is None else \
+        long_wmd_frames(missing, max_wmd_fill_n_frames_maybe)
     stats = {'n_keypoints_missing': int(missing.sum()), 'n_keypoints_filled': 0, 'n_jumps': 0,
-             'n_keypoints_outliers': remove_outliers_bang(xy) if remove_outliers else 0}
+             'n_keypoints_outliers': remove_outliers_bang(xy, unfillable_maybe) if remove_outliers else 0}
     for m in range(n_mice):
         for k in range(n_kpts):
-            stats['n_keypoints_filled'] += fill_short_gaps_bang(xy[:, m, k])
+            stats['n_keypoints_filled'] += fill_short_gaps_bang(
+                xy[:, m, k], None if unfillable_maybe is None else unfillable_maybe[:, m])
     tracked = ~np.isnan(xy).any(axis=(-1, -2))                          # (n_frames, n_mice)
     ids = np.full((n_frames, n_mice), -1, dtype=np.int64)
     next_id = first_id
@@ -214,15 +242,17 @@ def split_sequences(n_seqs: int, seed: int) -> list[np.ndarray]:
     return [np.sort(perm[s:e]) for s, e in zip(np.r_[0, ends[:-1]], ends)]
 
 
-def convert_split(seqs: list[tuple[str, str, np.ndarray]], remove_outliers: bool = False) -> tuple[dict, dict, np.ndarray]:
+def convert_split(seqs: list[tuple[str, str, np.ndarray]], remove_outliers: bool = False,
+                  max_wmd_fill_n_frames_maybe: int | None = None) -> tuple[dict, dict, np.ndarray]:
     """ Converts a list of (name, file name, keypoints) sequences to the fields of one output file, but for
-    'arenabounds', removing outliers if remove_outliers.  Also returns the stats, and the sequences' keypoint histograms, (n_seqs, 2, n_bins), for
-    estimating their arenas. """
+    'arenabounds', with clean_sequence's remove_outliers and max_wmd_fill_n_frames_maybe.  Also returns the
+    stats, and the sequences' keypoint histograms, (n_seqs, 2, n_bins), for estimating their arenas. """
     Xs, idss, hists = [], [], []
     stats = {}
     next_id = 0
     for name, file_name, kp in seqs:
-        X, ids, s = clean_sequence(kp, IN_FILE_FRAME_SIZES_PX[file_name], next_id, remove_outliers=remove_outliers)
+        X, ids, s = clean_sequence(kp, IN_FILE_FRAME_SIZES_PX[file_name], next_id, remove_outliers=remove_outliers,
+                                   max_wmd_fill_n_frames_maybe=max_wmd_fill_n_frames_maybe)
         next_id = max(next_id, ids.max() + 1)
         Xs.append(X)
         idss.append(ids)
@@ -257,6 +287,9 @@ def main():
                              f'(default: {" ".join(DEFAULT_SPLIT_FILE_NAMES)})')
     parser.add_argument('--remove-outliers', action='store_true',
                         help='remove outlying keypoints before filling gaps (remove_outliers_bang)')
+    parser.add_argument('--max-wmd-fill-n-frames', type=int, default=None,
+                        help="don't fill gaps that overlap a whole-mouse dropout longer than this many frames "
+                             '(default: no such limit)')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 
@@ -264,6 +297,7 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
     manifest = {'seed': args.seed, 'split_file_names': args.split_files, 'max_gap_n_frames': MAX_GAP_N_FRAMES,
                 'max_step_px': MAX_STEP_PX, 'max_turn_rad': MAX_TURN_RAD, 'remove_outliers': args.remove_outliers,
+                'max_wmd_fill_n_frames': args.max_wmd_fill_n_frames,
                 'outlier_half_window_n_frames': OUTLIER_HALF_WINDOW_N_FRAMES,
                 'outlier_max_deviation_cm': OUTLIER_MAX_DEVIATION_CM, 'outlier_body_kpnames': OUTLIER_BODY_KPNAMES,
                 'cm_per_px': CM_PER_PX, 'origin_px': ORIGIN_PX.tolist(), 'splits': {}}
@@ -271,10 +305,10 @@ def main():
     split_pool_idx = np.nonzero(issplit)[0]
     split_idxs = [split_pool_idx[idx] for idx in split_sequences(len(split_pool_idx), args.seed)]
     LOG.info(f'Splitting the {len(split_pool_idx)} sequences of {", ".join(args.split_files)}')
-    converted = [convert_split([seqs[i] for i in idx], args.remove_outliers) for idx in split_idxs]
+    converted = [convert_split([seqs[i] for i in idx], args.remove_outliers, args.max_wmd_fill_n_frames) for idx in split_idxs]
     # the other sequences are converted only for their keypoint histograms, for the arenas
     other_idx = np.nonzero(~issplit)[0]
-    other_hists = convert_split([seqs[i] for i in other_idx], args.remove_outliers)[2] if len(other_idx) > 0 else None
+    other_hists = convert_split([seqs[i] for i in other_idx], args.remove_outliers, args.max_wmd_fill_n_frames)[2] if len(other_idx) > 0 else None
 
     # each sequence's arena, from its video's floor where it has one, and all the sequences' keypoints
     LOG.info('Measuring the arena floor in the videos...')
