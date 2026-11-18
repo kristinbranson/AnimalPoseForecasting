@@ -32,7 +32,8 @@ tracked frames of one mouse with no jumps.  It is -1 for untracked frames, whose
 'videoidx' is the sequence's index in the file, and 'frames' the frame within the sequence.
 'arenabounds' is the arena at each frame, (x0, x1, y0, y1) in cm.  There are no categories.  The files
 also have 'seqnames' and 'seqsourcefiles', the MABe22 name and file of each sequence, by videoidx.  A JSON
-file lists the sequences in each split, with their arena placements, and the placements' arenas.
+file, splits.json, lists the sequences in each split, with their arena placements, and the placements' arenas,
+and records the settings, the command line, and the version of the code (apf.code_version) that made them.
 
 Run it as python -m mousellm.convert_mabe22.
 """
@@ -41,10 +42,12 @@ import hashlib
 import json
 import logging
 import os
+import sys
 import warnings
 
 import numpy as np
 
+from apf.code_version import code_version, describe_code_version
 from mousellm import arena
 from mousellm.config import CM_PER_PX, FRAME_SIZE_PX, ORIGIN_PX, keypointnames, kpheading_back, kpheading_front, kporigin
 
@@ -290,12 +293,17 @@ def main():
     parser.add_argument('--max-wmd-fill-n-frames', type=int, default=None,
                         help="don't fill gaps that overlap a whole-mouse dropout longer than this many frames "
                              '(default: no such limit)')
+    parser.add_argument('--allow-uncommitted-changes', action='store_true',
+                        help='run even if the code has uncommitted changes, which are then saved in splits.json')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
+    # before anything slow, and raises if there are uncommitted changes
+    version = code_version(allow_uncommitted_changes=args.allow_uncommitted_changes)
+    LOG.info(f'Code at {describe_code_version(version)}')
 
     seqs = load_sequences(args.indir)
     os.makedirs(args.outdir, exist_ok=True)
-    manifest = {'seed': args.seed, 'split_file_names': args.split_files, 'max_gap_n_frames': MAX_GAP_N_FRAMES,
+    manifest = {'command_line': [sys.executable] + sys.argv, 'code_version': version, 'seed': args.seed, 'split_file_names': args.split_files, 'max_gap_n_frames': MAX_GAP_N_FRAMES,
                 'max_step_px': MAX_STEP_PX, 'max_turn_rad': MAX_TURN_RAD, 'remove_outliers': args.remove_outliers,
                 'max_wmd_fill_n_frames': args.max_wmd_fill_n_frames,
                 'outlier_half_window_n_frames': OUTLIER_HALF_WINDOW_N_FRAMES,
