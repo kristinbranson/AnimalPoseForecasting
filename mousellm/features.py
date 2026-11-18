@@ -2,35 +2,36 @@
 
 Keypoint arrays here are (n_agents, n_frames, 2, n_keypoints), the layout of the 'keypoints' Data in
 experiments/mouse.py, with positions in cm.  The arena's walls are an axis-aligned box per frame,
-(x0, x1, y0, y1) in cm, which mousellm/arena.py estimates for each sequence.
+(x0, x1, y0, y1) in cm, which mousellm/arena.py estimates for each sequence.  Which keypoints the features are
+made from is set by a feature set, mousellm.config.MouseFeatureSet.
 """
 import warnings
 
 import numpy as np
 
 from apf.utils import modrange, rotate_2d_points
-from mousellm.config import (
-    SENSORY_PARAMS, kporigin, kpheading_back, kpheading_front, kprelative,
-    kphead, kpvision_other, kptouch, kptouch_other,
-)
+from mousellm.config import DEFAULT_FEATURE_SET, SENSORY_PARAMS, MouseFeatureSet, kphead, kpheading_back, kpheading_front
 
 # compute_sensory computes this many frames at a time
 SENSORY_CHUNK_N_FRAMES = 100000
 
 
-def body_centric_kp(Xkp: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Centers keypoints on the center keypoint and rotates them so that the mouse points along +y.
+def body_centric_kp(Xkp: np.ndarray, feature_set: MouseFeatureSet = DEFAULT_FEATURE_SET) \
+        -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Centers keypoints on the feature set's origin keypoint and rotates them so that the mouse points along
+    +y.
 
     Args:
         Xkp: (n_agents, n_frames, 2, n_keypoints) keypoint positions.
+        feature_set: the feature set, whose kporigin is the origin.
 
     Returns:
         Xn: (n_agents, n_frames, 2, n_keypoints) keypoints in the mouse's frame.
-        origin: (n_agents, n_frames, 2) position of the center keypoint.
+        origin: (n_agents, n_frames, 2) position of the origin keypoint.
         theta: (n_agents, n_frames) orientation, the angle of the tail base to neck vector minus pi/2, as
             for the flies.
     """
-    origin = Xkp[..., kporigin]
+    origin = Xkp[..., feature_set.kporigin]
     vec = Xkp[..., kpheading_front] - Xkp[..., kpheading_back]
     theta = modrange(np.arctan2(vec[..., 1], vec[..., 0]) - np.pi / 2, -np.pi, np.pi)
     # rotate_2d_points takes points on axis 0 and (x, y) on axis 1
@@ -39,33 +40,36 @@ def body_centric_kp(Xkp: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray
     return np.moveaxis(Xn, (0, 1), (-1, -2)), origin, theta
 
 
-def body_centric_kp_to_pose(Xkp: np.ndarray) -> np.ndarray:
+def body_centric_kp_to_pose(Xkp: np.ndarray, feature_set: MouseFeatureSet = DEFAULT_FEATURE_SET) -> np.ndarray:
     """Pose features from keypoints: origin x and y, orientation, then the body-frame x and y of every
-    keypoint but the origin one (mousellm.config.posenames).
+    keypoint but the origin one (the feature set's posenames).
 
     Args:
         Xkp: (n_agents, n_frames, 2, n_keypoints) keypoint positions.
+        feature_set: the feature set.
 
     Returns:
         pose: (n_agents, n_frames, n_pose_features)
     """
-    Xn, origin, theta = body_centric_kp(Xkp)
+    Xn, origin, theta = body_centric_kp(Xkp, feature_set)
     # (n_agents, n_frames, n_relative_keypoints, 2), flattened to x, y per keypoint
-    relative = np.swapaxes(Xn[..., kprelative], -1, -2).reshape(Xn.shape[:2] + (-1,))
+    relative = np.swapaxes(Xn[..., feature_set.kprelative], -1, -2).reshape(Xn.shape[:2] + (-1,))
     return np.concatenate([origin, theta[..., None], relative], axis=-1)
 
 
-def pose_to_kp(pose: np.ndarray) -> np.ndarray:
+def pose_to_kp(pose: np.ndarray, feature_set: MouseFeatureSet = DEFAULT_FEATURE_SET) -> np.ndarray:
     """Inverse of body_centric_kp_to_pose.
 
     Args:
         pose: (..., n_pose_features)
+        feature_set: the feature set the pose features are of.
 
     Returns:
         Xkp: (..., 2, n_keypoints) keypoint positions.
     """
     origin = pose[..., :2]
     theta = pose[..., 2]
+    kprelative = feature_set.kprelative
     relative = pose[..., 3:].reshape(pose.shape[:-1] + (len(kprelative), 2))
     Xn = np.zeros(pose.shape[:-1] + (len(kprelative) + 1, 2), dtype=pose.dtype)
     Xn[..., kprelative, :] = relative
@@ -177,30 +181,63 @@ def compute_wall_vision(head: np.ndarray, theta: np.ndarray, arena_bounds: np.nd
     return 1. - np.minimum(1., SENSORY_PARAMS['wall_vision_mult'] * dist ** SENSORY_PARAMS['wall_vision_exp'])
 
 
-def get_sensory_feature_idx() -> dict[str, list[int]]:
-    """ The [start, end) feature indices of each kind of sensory feature compute_sensory returns. """
+def compute_wall_distance(Xkp: np.ndarray, arena_bounds: np.ndarray) -> np.ndarray:
+    """The signed distance from each of some of one mouse's keypoints to the nearest arena wall, in cm:
+    positive inside the arena, 0 on a wall, negative past one (the distance outside), and capped at
+    SENSORY_PARAMS['wall_distance_max_cm'] inside.
+
+    Args:
+        Xkp: (n_frames, 2, n_kp) the mouse's keypoints.
+        arena_bounds: (n_frames, 4) the arena walls, (x0, x1, y0, y1).
+
+    Returns:
+        distance: (n_kp, n_frames)
+    """
+    x0, x1, y0, y1 = (arena_bounds[:, i:i + 1] for i in range(4))     # (n_frames, 1) each
+    x, y = Xkp[:, 0], Xkp[:, 1]                                         # (n_frames, n_kp)
+    # signed distance to the box's boundary: inside, the distance to the nearest wall; outside, minus the
+    # distance to the box
+    dx = np.maximum(x0 - x, x - x1)                                     # > 0 past a vertical wall
+    dy = np.maximum(y0 - y, y - y1)
+    outside = np.hypot(np.maximum(dx, 0.), np.maximum(dy, 0.))
+    inside = np.minimum(-np.maximum(dx, dy), SENSORY_PARAMS['wall_distance_max_cm'])
+    distance = np.where((dx > 0) | (dy > 0), -outside, inside)
+    return distance.T
+
+
+def get_sensory_feature_idx(feature_set: MouseFeatureSet = DEFAULT_FEATURE_SET) -> dict[str, list[int]]:
+    """ The [start, end) feature indices of each kind of sensory feature compute_sensory returns, for
+    feature_set.  wall_distance is there only if the feature set has wall distance keypoints. """
     n_vision = SENSORY_PARAMS['n_oma']
-    n_touch = len(kptouch) * len(kptouch_other)
-    return {'othermice_vision': [0, n_vision], 'othermice_touch': [n_vision, n_vision + n_touch],
-            'wall_vision': [n_vision + n_touch, 2 * n_vision + n_touch]}
+    n_touch = len(feature_set.kptouch) * len(feature_set.kptouch_other)
+    idx = {'othermice_vision': [0, n_vision], 'othermice_touch': [n_vision, n_vision + n_touch],
+           'wall_vision': [n_vision + n_touch, 2 * n_vision + n_touch]}
+    if feature_set.kpwalldistance:
+        idx['wall_distance'] = [2 * n_vision + n_touch, 2 * n_vision + n_touch + len(feature_set.kpwalldistance)]
+    return idx
 
 
 def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
-                    isdata: np.ndarray | None = None) -> np.ndarray:
-    """Sensory features of one mouse: vision of the other mice, touch of the other mice, then vision of the
-    arena walls.
+                    isdata: np.ndarray | None = None,
+                    feature_set: MouseFeatureSet = DEFAULT_FEATURE_SET) -> np.ndarray:
+    """Sensory features of one mouse: vision of the other mice, touch of the other mice, vision of the arena
+    walls, then, if the feature set has them, the signed distance from each of some keypoints to the nearest
+    wall.  Vision is from the head point (the mean of the kphead keypoints) and faces the body heading, tail
+    base to neck, or, if the feature set has a kphead_front_maybe, the head's orientation, from the head point
+    toward that keypoint.  Its middle bins look ahead, its first and last bins behind.
 
     Args:
         Xkp: (n_agents, n_frames, 2, n_keypoints) keypoint positions of all the mice.
         mousenum: index of the mouse to compute the features of.
         arena_bounds: (n_frames, 4) the arena walls at each frame, (x0, x1, y0, y1).
         isdata: (n_frames,) whether the mouse has data at each frame.  Other frames are NaN.  None for all.
+        feature_set: the feature set.
 
     Returns:
         sensory: (n_frames, n_sensory_features), with the features in get_sensory_feature_idx order.
     """
     n_frames = Xkp.shape[1]
-    idx = get_sensory_feature_idx()
+    idx = get_sensory_feature_idx(feature_set)
     n_sensory = max(v[1] for v in idx.values())
     sensory = np.full((n_frames, n_sensory), np.nan)
     if isdata is None:
@@ -221,13 +258,22 @@ def compute_sensory(Xkp: np.ndarray, mousenum: int, arena_bounds: np.ndarray,
             # a mouse alone gets one untracked companion
             other = np.full((1,) + main.shape, np.nan)
         other = np.moveaxis(other, 0, -1)                               # (n, 2, n_keypoints, n_other)
-        _, _, theta = body_centric_kp(main[None])
-        head = main[..., kphead].mean(axis=-1)
-        facing = theta[0] + np.pi / 2
-        vision = compute_othermice_vision(head, facing, other[:, :, kpvision_other])
-        touch = compute_othermice_touch(main[..., kptouch], other[:, :, kptouch_other])
+        head = main[..., kphead].mean(axis=-1)                         # (n, 2)
+        if feature_set.kphead_front_maybe is None:
+            _, _, theta = body_centric_kp(main[None], feature_set)
+            facing = theta[0] + np.pi / 2
+        else:
+            # the head's orientation: from the head point toward the kphead_front_maybe keypoint
+            tofront = main[..., feature_set.kphead_front_maybe] - head
+            facing = np.arctan2(tofront[:, 1], tofront[:, 0])
+        vision = compute_othermice_vision(head, facing, other[:, :, feature_set.kpvision_other])
+        touch = compute_othermice_touch(main[..., feature_set.kptouch], other[:, :, feature_set.kptouch_other])
         walls = compute_wall_vision(head, facing, arena_bounds[framescurr])
         sensory[framescurr, sv[0]:sv[1]] = vision.T
         sensory[framescurr, st[0]:st[1]] = touch.T
         sensory[framescurr, sw[0]:sw[1]] = walls.T
+        if 'wall_distance' in idx:
+            swd = idx['wall_distance']
+            sensory[framescurr, swd[0]:swd[1]] = compute_wall_distance(main[..., feature_set.kpwalldistance],
+                                                                       arena_bounds[framescurr]).T
     return sensory

@@ -40,7 +40,7 @@ class Animal:
     debug_plot_kwargs: dict = field(default_factory=dict)
 
 
-def _fly() -> Animal:
+def _fly(config_maybe: dict | None) -> Animal:
     import experiments.flyllm
     import flyllm.config
     return Animal(
@@ -54,35 +54,38 @@ def _fly() -> Animal:
     )
 
 
-def _mouse() -> Animal:
+def _mouse(config_maybe: dict | None) -> Animal:
     import experiments.mouse
     import mousellm.config
+    # the pose feature names depend on the config's feature set
+    posenames = mousellm.config.config_feature_set(config_maybe).posenames
     return Animal(
         name='mouse',
         read_config=mousellm.config.read_config,
         make_dataset=experiments.mouse.make_dataset,
-        posenames=mousellm.config.posenames,
+        posenames=posenames,
         featangle=mousellm.config.featangle,
         length_unit='cm',
         dataset_source_file_names=['experiments/mouse.py', 'mousellm/config.py', 'mousellm/features.py'],
         debug_plot_kwargs={'kptidx': mousellm.config.keypointidx, 'skelidx': mousellm.config.skeleton_edges,
-                           'outnames': mousellm.config.posenames},
+                           'outnames': posenames},
     )
 
 
 ANIMAL_FUNCTIONS = {'fly': _fly, 'mouse': _mouse}
 
 
-def get_animal(name: str) -> Animal:
-    """ The Animal for the 'animal' config value name. """
+def get_animal(name: str, config_maybe: dict | None = None) -> Animal:
+    """ The Animal for the 'animal' config value name, for the config config_maybe if it's given (the
+    mouse's pose feature names depend on its 'mouse_feature_set'), else for that animal's defaults. """
     if name not in ANIMAL_FUNCTIONS:
         raise ValueError(f"animal is {name!r}, but must be one of {list(ANIMAL_FUNCTIONS)}")
-    return ANIMAL_FUNCTIONS[name]()
+    return ANIMAL_FUNCTIONS[name](config_maybe)
 
 
 def config_animal(config: dict) -> Animal:
     """ The Animal a config dict is for. """
-    return get_animal(config.get('animal', DEFAULT_ANIMAL_NAME))
+    return get_animal(config.get('animal', DEFAULT_ANIMAL_NAME), config)
 
 
 def config_file_animal(config_file_name: str) -> Animal:

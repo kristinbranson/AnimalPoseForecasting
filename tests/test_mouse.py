@@ -1,4 +1,5 @@
 """Checks of the mouse pipeline: mousellm/features.py, mousellm/convert_mabe22.py, experiments/mouse.py.
+Unless a test says otherwise, it is of the default feature set, center_bodyvision.
 
 Run from the repository root with
     python -m pytest tests/test_mouse.py
@@ -14,18 +15,20 @@ from apf.data import flip_agents, flip_arena_bounds, get_flip_idx
 from experiments.mouse import BodyCentricKP, Sensory
 from mousellm import arena, convert_mabe22
 from mousellm.config import (
-    SENSORY_PARAMS, keypointnames, kphead, kporigin, kpheading_back, kpheading_front, posenames
+    FEATURE_SETS, SENSORY_PARAMS, keypointnames, kphead, kporigin, kpheading_back, kpheading_front, posenames,
+    read_config
 )
-from mousellm.features import body_centric_kp, compute_wall_vision, get_sensory_feature_idx
+from mousellm.features import body_centric_kp, compute_wall_distance, compute_wall_vision, get_sensory_feature_idx
 
 N_KEYPOINTS = len(keypointnames)
 # An arena so big that the walls are far from every mouse in the tests of the other sensory features
 BIG_ARENA_BOUNDS = np.array([-1000., 1000., -1000., 1000.])
 
 
-def sensory_in_big_arena(Xkp, **kwargs):
+def sensory_in_big_arena(Xkp, feature_set_name='center_bodyvision', **kwargs):
     """ Sensory features of Xkp, (n_agents, n_frames, 2, n_keypoints), in BIG_ARENA_BOUNDS. """
-    return Sensory()(Xkp, arena_bounds=np.tile(BIG_ARENA_BOUNDS, (Xkp.shape[1], 1)), **kwargs)
+    return Sensory(feature_set_name=feature_set_name)(Xkp, arena_bounds=np.tile(BIG_ARENA_BOUNDS, (Xkp.shape[1], 1)),
+                                                      **kwargs)
 
 
 def straight_mouse(x0, y0, heading, length=6.):
@@ -297,6 +300,75 @@ def test_animate_pose_writes_a_video():
             ['ffprobe', '-v', 'error', '-count_frames', '-select_streams', 'v:0', '-show_entries',
              'stream=nb_read_frames', '-of', 'csv=p=0', out_file_path], capture_output=True, text=True).stdout
         assert int(n_video_frames) == n_frames
+
+
+def test_neck_feature_set_pose_round_trip():
+    """ In the neck_headvision feature set, the body frame's origin is the neck, the center keypoint is a
+    body-relative one, and BodyCentricKP.invert undoes BodyCentricKP.apply. """
+    feature_set = FEATURE_SETS['neck_headvision']
+    assert feature_set.posenames[:3] == ['neck_x', 'neck_y', 'orientation']
+    assert 'center_x' in feature_set.posenames
+    rng = np.random.default_rng(0)
+    Xkp = rng.normal(size=(3, 50, 2, N_KEYPOINTS)) * 5
+    op = BodyCentricKP(feature_set_name='neck_headvision')
+    pose = op.apply(Xkp)
+    assert np.allclose(pose[..., :2], Xkp[..., keypointnames.index('neck')])
+    assert np.allclose(op.invert(pose), Xkp)
+    Xn, _, _ = body_centric_kp(Xkp, feature_set)
+    assert np.allclose(Xn[..., keypointnames.index('neck')], 0.)
+
+
+def test_neck_feature_set_sensory_sizes():
+    """ The neck_headvision feature set has 10 x 10 touch features and 10 wall distances, 254 in all. """
+    idx = get_sensory_feature_idx(FEATURE_SETS['neck_headvision'])
+    assert idx['othermice_touch'][1] - idx['othermice_touch'][0] == 100
+    assert idx['wall_distance'][1] - idx['wall_distance'][0] == 10
+    assert max(v[1] for v in idx.values()) == 254
+    assert 'wall_distance' not in get_sensory_feature_idx()
+
+
+def test_head_vision_faces_the_nose():
+    """ For a mouse whose body faces +x and whose head is turned 90 degrees left, toward +y, a mouse ahead of
+    its head is straight ahead in the neck_headvision feature set's vision, and a mouse ahead of its body is
+    to its right, 90 degrees from straight ahead. """
+    a = straight_mouse(0., 0., 0.)
+    for name, xy in [('left_ear', (-.3, .5)), ('right_ear', (.3, .5)), ('nose', (0., 2.))]:
+        a[:, keypointnames.index(name)] = xy                         # the head point is (0, 1), facing +y
+    n_oma = SENSORY_PARAMS['n_oma']
+    s = get_sensory_feature_idx(FEATURE_SETS['neck_headvision'])['othermice_vision']
+    for other, expected_bin in [(straight_mouse(0., 16., 0.), n_oma // 2), (straight_mouse(16., 1., np.pi / 2), n_oma // 4)]:
+        sensory = sensory_in_big_arena(np.stack([a, other])[:, None], feature_set_name='neck_headvision')
+        lit = np.nonzero(sensory[0, 0, s[0]:s[1]] > 0)[0]
+        assert len(lit) > 0 and np.all(np.abs(lit - expected_bin) <= 3), (expected_bin, lit)
+
+
+def test_wall_distance():
+    """ The wall distance is capped inside the arena, falls to 0 at a wall, and is minus the distance to the
+    box outside it, including past a corner. """
+    bounds = np.array([-26., 26., -26., 26.])
+    points = np.array([[0., 0.], [24., 0.], [26., 0.], [27., 0.], [28., 27.]])     # (n_kp, 2)
+    d = compute_wall_distance(points.T[None], bounds[None])[:, 0]
+    assert np.allclose(d, [SENSORY_PARAMS['wall_distance_max_cm'], 2., 0., -1., -np.sqrt(5.)])
+
+
+def test_read_config_rejects_binning_a_body_relative_feature():
+    """ A config of the neck_headvision feature set that bins center_x and center_y, which are body-relative
+    there, is an error; 'global' bins the neck's movement. """
+    import json
+    import os
+    import tempfile
+    with tempfile.TemporaryDirectory() as dir_path:
+        config_file_path = os.path.join(dir_path, 'config.json')
+        for discreteidx, ok in [(['center_x', 'center_y', 'orientation'], False), ('global', True),
+                                (['neck_x', 'neck_y', 'orientation'], True)]:
+            with open(config_file_path, 'w') as f:
+                json.dump({'mouse_feature_set': 'neck_headvision', 'discreteidx': discreteidx}, f)
+            try:
+                config = read_config(config_file_path)
+            except ValueError:
+                assert not ok, discreteidx
+            else:
+                assert ok and list(config['discreteidx']) == [0, 1, 2], discreteidx
 
 
 if __name__ == '__main__':

@@ -1,10 +1,11 @@
 """Functions for running mouse experiments, on the MABe22 mouse triplets.
 
 The counterpart of experiments/flyllm.py.  Pose is body-centric keypoints (mousellm.features), the inputs
-are the previous movement, the pose and the sensory features (vision and touch of the other mice, and vision
-of the arena walls), and the labels are the next
+are the previous movement, the pose and the sensory features (vision and touch of the other mice, vision of
+the arena walls, and, in some feature sets, the distance to the walls), and the labels are the next
 movement: forward, sideways and turn of the body frame, discretized, and the change in the body-frame
-keypoints, continuous.
+keypoints, continuous.  The config's 'mouse_feature_set' picks which keypoints these are made from
+(mousellm.config.FEATURE_SETS).
 """
 import logging
 from dataclasses import dataclass
@@ -16,7 +17,9 @@ from apf.dataset import (
     apply_opers_from_data, apply_opers_from_data_params
 )
 from apf.io import load_and_filter_data
-from mousellm.config import featangle, featrelative, keypointnames
+from mousellm.config import (
+    DEFAULT_FEATURE_SET_NAME, FEATURE_SETS, config_feature_set, featangle, featrelative, keypointnames
+)
 from mousellm.features import body_centric_kp_to_pose, compute_sensory, get_sensory_feature_idx, pose_to_kp
 
 LOG = logging.getLogger(__name__)
@@ -24,16 +27,18 @@ LOG = logging.getLogger(__name__)
 
 @dataclass
 class Sensory(Operation):
-    """ Computes the mice's sensory features: vision and touch of the other mice, and vision of the arena
-    walls.
+    """ Computes the mice's sensory features: vision and touch of the other mice, vision of the arena walls,
+    and, in some feature sets, the distance to the walls.
 
     NOTE: this operation is not invertible.
     Attributes:
         idxinfo: Which dimensions of the sensory output are which kind of feature.
+        feature_set_name: the feature set, a key of mousellm.config.FEATURE_SETS.
     """
 
     localattrs = ['idxinfo']
     idxinfo: dict | None = None
+    feature_set_name: str = DEFAULT_FEATURE_SET_NAME
 
     def apply(self, Xkp: np.ndarray, arena_bounds: np.ndarray, isdata: np.ndarray | None = None) -> np.ndarray:
         """ Computes sensory features from keypoints.
@@ -47,10 +52,12 @@ class Sensory(Operation):
         Returns:
             sensory_data: (n_agents, n_frames, n_sensory_features) float array
         """
-        self.idxinfo = get_sensory_feature_idx()
+        feature_set = FEATURE_SETS[self.feature_set_name]
+        self.idxinfo = get_sensory_feature_idx(feature_set)
         sensory_data = None
         for mousenum in range(Xkp.shape[0]):
-            feat = compute_sensory(Xkp, mousenum, arena_bounds, None if isdata is None else isdata[:, mousenum])
+            feat = compute_sensory(Xkp, mousenum, arena_bounds, None if isdata is None else isdata[:, mousenum],
+                                   feature_set=feature_set)
             if sensory_data is None:
                 sensory_data = np.empty((Xkp.shape[0],) + feat.shape, dtype=feat.dtype)
             sensory_data[mousenum] = feat
@@ -63,21 +70,23 @@ class Sensory(Operation):
 
 @dataclass
 class BodyCentricKP(Operation):
-    """ Computes pose features, body-centric keypoints (mousellm.config.posenames), from keypoints. """
+    """ Computes pose features, body-centric keypoints (the posenames of the feature set named
+    feature_set_name, a key of mousellm.config.FEATURE_SETS), from keypoints. """
 
-    def __init__(self):
+    def __init__(self, feature_set_name: str = DEFAULT_FEATURE_SET_NAME):
         self.name = 'pose'
+        self.feature_set_name = feature_set_name
 
     def apply(self, Xkp: np.ndarray) -> np.ndarray:
         """ Xkp: (n_agents, n_frames, 2, n_keypoints) -> (n_agents, n_frames, n_pose_features) """
-        return body_centric_kp_to_pose(Xkp)
+        return body_centric_kp_to_pose(Xkp, FEATURE_SETS[self.feature_set_name])
 
     def invert(self, pose: np.ndarray, ids: np.ndarray | None = None) -> np.ndarray:
         """ pose: (..., n_pose_features) -> (..., 2, n_keypoints)
 
         ids, the track ids, are unused.  The dataset metadata passes them to the pose operation, since
         experiments.flyllm.Pose needs them. """
-        return pose_to_kp(pose)
+        return pose_to_kp(pose, FEATURE_SETS[self.feature_set_name])
 
 
 def load_data(
@@ -155,14 +164,15 @@ def make_dataset(
     Xkp, ids, isstart, isdata, useoutputmask, labels, categories, arena_bounds = \
         load_data(config, config[filename], debug=debug)
 
-    LOG.info('Computing input and label features for dataset...')
+    feature_set_name = config_feature_set(config).name
+    LOG.info(f'Computing input and label features for dataset, with the {feature_set_name} feature set...')
     track = Data('keypoints', Xkp.T, [])
 
     LOG.info('Computing sensory features...')
-    sensory = Sensory()(track, arena_bounds=arena_bounds, isdata=isdata)
+    sensory = Sensory(feature_set_name=feature_set_name)(track, arena_bounds=arena_bounds, isdata=isdata)
 
     LOG.info('Computing body-centric keypoint pose features...')
-    pose = BodyCentricKP()(track)
+    pose = BodyCentricKP(feature_set_name=feature_set_name)(track)
 
     assert not np.any(np.isnan(sensory.array[isdata.T])) and np.all(
         np.isnan(sensory.array[~isdata.T])), "Sensory features should be nan iff isdata == False"

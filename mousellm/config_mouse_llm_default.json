@@ -1,6 +1,8 @@
 {
     "_comment_animal": "which animal the data is: fly or mouse. It picks the modules that read the config and build the datasets (flyllm/animals.py)",
     "animal": "mouse",
+    "_comment_mouse_feature_set": "which keypoints the pose and sensory features are made from, one of mousellm.config.FEATURE_SETS: center_bodyvision (origin at the center keypoint, vision facing the body heading; the no-walls, walls and pose-only models) or neck_headvision (Eyrun's of 2026-11-18: origin at the neck, vision facing the head, more vision and touch keypoints, and wall distances)",
+    "mouse_feature_set": "center_bodyvision",
     "datadir": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse-apf-ready",
     "_comment_datadir": "parent directory of data",
     "_comment_trainfilestr": "names of files containing training and validation data, made by mousellm/convert_mabe22.py. test.npz, the held-out test set, is not used in training",
@@ -60,12 +62,8 @@
     "flatten_obs_idx": null,
     "flatten_do_separate_inputs": false,
     "_comment_flatten_do_separate_inputs": "whether to separate the input features used by different input types for flattened models",
-    "_comment_discreteidx": "which label indices should be discretized: the global movement, forward, sideways and turn",
-    "discreteidx": [
-        "center_x",
-        "center_y",
-        "orientation"
-    ],
+    "_comment_discreteidx": "which label indices should be discretized: 'global' for the global movement, forward, sideways and turn of the body frame's origin, which are the pose features named <origin keypoint>_x, <origin keypoint>_y and orientation (e.g. center_x, center_y, orientation in the center_bodyvision feature set)",
+    "discreteidx": "global",
     "_comment_discretize_nbins": "number of bins to discretize each output into",
     "discretize_nbins": 25,
     "p_add_input_noise": 0,
