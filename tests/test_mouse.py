@@ -279,6 +279,16 @@ def test_clean_sequence_tracks():
     assert np.allclose(X800, X, atol=CM_PER_PX, equal_nan=True)
 
 
+def test_feature_set_is_in_the_dataset_cache_key():
+    """ Configs that differ only in their mouse feature set get different dataset cache keys, so neither loads the
+    other's features. """
+    from flyllm.prepare import dataset_cache_key
+    config = {'animal': 'mouse', 'mouse_feature_set': 'center_bodyvision'}
+    key = dataset_cache_key(config, True, True, False)
+    other_key = dataset_cache_key({**config, 'mouse_feature_set': 'neck_headvision'}, True, True, False)
+    assert key != other_key
+
+
 def test_outliers_are_removed_and_filled():
     """ With remove_outliers, a keypoint that jumps away from the body for two frames and back is replaced by
     a straight line across them, and a mouse walking steadily, or turning its head, is left alone. """

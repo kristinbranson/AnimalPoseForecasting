@@ -310,7 +310,7 @@ DATASET_SOURCE_FILES = [
 DATASET_CONFIG_KEYS = [
     'animal', 'intrainfile', 'invalfile', 'contextl', 'tspred_global', 'dataset_params',
     'discreteidx', 'discretize_nbins', 'discretize_epsilon', 'all_discretize_epsilon', 'simplify_out',
-    'bin_edges_absolute', 'categories', 'output_categories', 'augment_flip',
+    'bin_edges_absolute', 'categories', 'output_categories', 'augment_flip', 'mouse_feature_set',
 ]
 
 def _json_default(x):
