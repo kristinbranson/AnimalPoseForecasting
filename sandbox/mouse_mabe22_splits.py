@@ -169,7 +169,8 @@ def main():
     p.add_argument('--raw_dir', default=DEFAULT_RAW_DIR, help="the MABe22 mouse download")
     p.add_argument('--meta_dir', default=None, help="MABe22 github metadata (default OUT_DIR/metadata; downloaded "
                                                    "if missing)")
-    p.add_argument('--out_dir', default=DEFAULT_OUT_DIR)
+    # required, so that the default can't overwrite someone else's split files by accident
+    p.add_argument('--out_dir', required=True, help=f'where to write the split files (e.g. {DEFAULT_OUT_DIR})')
     p.add_argument('--rounds', nargs='+', default=list(ROUNDS), choices=list(ROUNDS))
     args = p.parse_args()
     meta_dir = args.meta_dir or os.path.join(args.out_dir, 'metadata')
