@@ -1,0 +1,52 @@
+{
+    "_comment": "Eyrun Eyjolfsdottir's config_mouse_llm_neck_headvision_badtracking_dmodel256_20261118.json (configs/ in her copy of AnimalPoseForecasting), with mouse_feature_set added for this repository, and without bin edges.  MABe22 mouse triplets (round-1 pose files), with the neck_headvision feature set: body frame at the neck (heading tail base to neck); vision of the other mice and of the walls from the head point, facing the nose, with the other mice projected from all keypoints but the tail middle and tip; touch from all keypoints but neck and center to the other mice's nose, ears, paws and tail; signed distance to the nearest wall per keypoint.  Otherwise as Adam Taylor's config_mouse_llm_bodycentric_wallvision_poseonly_dmodel256_20261116.json (d_model 256, contextl 256, 4-GPU linear learning-rate scaling with 4 warmup epochs).  Settings not here are in mousellm/config_mouse_llm_default.json.",
+
+    "animal": "mouse",
+
+    "_comment_mouse_feature_set": "Eyrun's features of 2026-11-18 (mousellm.config.FEATURE_SETS)",
+    "mouse_feature_set": "neck_headvision",
+
+    "_comment_datadir": "official MABe22 round-1 splits with BadTracking labels (sandbox/mouse_mabe22_splits.py, sandbox/mouse_bad_tracking.py --add): train on combined = usertrain + testtrain, validate on test1; test2 is held out for evaluating simulation and the final probe scores",
+    "datadir": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse-apf-ready-v3-mabe22-splits/round1",
+    "intrainfilestr": "combined.npz",
+    "invalfilestr": "test1.npz",
+
+    "_comment_output_categories": "no loss (and no bin fitting) on motion targets that involve a badly tracked frame",
+    "output_categories": ["BadTracking==0"],
+
+    "_comment_bin_edges_absolute": "to be filled in from optimal binning of this config's training data (usertrain + testtrain), with BadTracking frames left out (python -m flyllm.batch_optimal_binning)",
+    "bin_edges_absolute": {},
+
+    "_comment_d_model": "embedding dimension, smaller than the default 2048",
+    "d_model": 256,
+
+    "lr_gpu_scaling": "linear",
+    "num_warmup_epochs": 4,
+
+    "_comment_niterplot": "no debug plots during training, which slow it down",
+    "niterplot": 1e100,
+
+    "_comment_obs_embedding": "wall vision is embedded as the other mice's vision is; wall_distance gets the default fully connected embedding",
+    "obs_embedding_types": {
+        "pose": "conv1d_time",
+        "othermice_vision": "conv2d",
+        "othermice_touch": "conv1d_time",
+        "wall_vision": "conv2d"
+    },
+    "obs_embedding_params": {
+        "pose": {
+            "channels": [32, 64, 128]
+        },
+        "othermice_touch": {
+            "channels": [128, 256, 512]
+        },
+        "othermice_vision": {
+            "channels": [8, 16, 32]
+        },
+        "wall_vision": {
+            "channels": [8, 16, 32]
+        }
+    },
+
+    "model_nickname": "neck_headvision_badtracking_dmodel256_20261118"
+}
