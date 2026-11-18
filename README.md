@@ -32,9 +32,9 @@ For each variant, the flow diagram (left) shows how data is transformed, and the
 
 ### Using the MABe22 mouse data
 
-The binning, dataset-cache and training scripts below work for flies or mice.  A config's `"animal"` entry, `"fly"` (the default) or `"mouse"`, picks the code that reads it and builds its datasets (`flyllm/animals.py`).  Mouse configs are in `mousellm/configs`, and fill in their defaults from `mousellm/config_mouse_llm_default.json`.
+The binning, feature-cache and training scripts below work for flies or mice.  A config's `"animal"` entry, `"fly"` (the default) or `"mouse"`, picks the code that reads it and builds its datasets (`flyllm/animals.py`).  Mouse configs are in `mousellm/configs`, and fill in their defaults from `mousellm/config_mouse_llm_default.json`.
 
-The mouse data is the MABe22 mouse triplets (https://data.caltech.edu/records/rdsa8-rde65).  To convert its keypoint files to the files APF reads:
+The mouse data is the MABe22 mouse triplets (https://data.caltech.edu/records/rdsa8-rde65).  The data goes through three stages: the **MABe22 files**, the downloaded keypoint files, in pixels; the **cleaned data**, the files APF reads, made from them; and the **feature cache**, the features computed from the cleaned data for a config, which training reads (below).  To make the cleaned data from the MABe22 files:
 
 ```bash
 python -m mousellm.convert_mabe22 --indir <MABe22 mouse dir> --outdir <out dir>
@@ -56,7 +56,7 @@ python -m flyllm.launch_optimal_binning <config>.json
 ```
 
 - It defaults to the `local` CPU queue, 16 slots (240 GB) and an 8 h limit.
-  - The job builds the training data itself and doesn't use the dataset cache, so it takes at least as long as a cache build.
+  - The job computes the features itself and doesn't use the feature cache, so it takes at least as long as a feature-cache build.
   - Use `-n` for more slots, `-q` for another queue and `-W` for another time limit.
   - `--debug-uselessdata` runs on a small subset of the data, which takes about 5 min in the `short` queue.
 - Everything goes in `--outdir`: logs, figures and the bin edges.  The default is a new numbered directory under `./runs/`.  That directory must not already exist.
@@ -64,13 +64,13 @@ python -m flyllm.launch_optimal_binning <config>.json
   - `*_bininfo.npz` also has each feature's transition matrix and log likelihood.
   - `*_histograms.png` shows each feature's histogram with the bin edges drawn over it, and how many samples fall in each bin.  Check it for empty or overloaded end bins.
 - As with training (below), the job runs with the same `python` you launch it with.  So that environment must be on a filesystem the compute nodes can see.
-- New bin edges change the data, so the next training run needs a new dataset cache.
+- New bin edges change the features, so the next training run needs a new feature cache.
 
 
 
-### Launching a dataset-cache build job
+### Launching a feature-cache build job
 
-Preprocessing the data takes over an hour and doesn't need a GPU.  So build the cache on a CPU node first, and training jobs will just load it.  Using any Python environment with AnimalPoseForecasting installed:
+The feature cache is the features computed from the cleaned data for a config, z-scored and binned, ready for training.  (The code calls it the dataset cache.)  Building it takes over an hour and doesn't need a GPU.  So build it on a CPU node first, and training jobs will just load it.  Using any Python environment with AnimalPoseForecasting installed:
 
 ```bash
 python -m flyllm.launch_build_dataset_cache <config>.json
@@ -79,13 +79,13 @@ python -m flyllm.launch_build_dataset_cache <config>.json
 - Its defaults fit the female config: the `local` CPU queue, 16 slots (240 GB) and a 6 h limit.
   - The last build took 84 min and peaked at 161 GB of memory.
   - Use `-n` for more slots, `-q` for another queue and `-W` for another time limit.
-- The cache file goes in the config's `dataset_cache_dir`.  Make sure that's set to a directory you can write to; `/nrs` is a good place.
-  - The file is named after the data-related config settings.  If a matching cache already exists, the job finishes right away without doing anything.
+- The feature cache file goes in the config's `dataset_cache_dir`.  Make sure that's set to a directory you can write to; `/nrs` is a good place.
+  - The file is named after the data-related config settings.  If a matching feature cache already exists, the job finishes right away without doing anything.
 - Logs go in `--outdir`.  The default is a new numbered directory under `./runs/`.
 - As with training, the job runs with the same `python` you launch it with.  So that environment must be on a filesystem the compute nodes can see.
-- **When you need a new cache:** only when something that affects the data changes.  That means settings such as the data files, `categories`, features or binning; the data files themselves (their size or modification time); the code that builds the datasets (the files listed in `DATASET_SOURCE_FILES` in `flyllm/prepare.py`); or whether the run uses `--debug-uselessdata`.
-  - Changing model or training settings (learning rate, epochs, GPU count, etc.) reuses the existing cache.
-  - If a training run can't find its cache, it builds one itself, but that uses up GPU time.
+- **When you need a new feature cache:** only when something that affects the features changes.  That means settings such as the cleaned data files, `categories`, features or binning; the cleaned data files themselves (their size or modification time); the code that computes the features (the files listed in `DATASET_SOURCE_FILES` in `flyllm/prepare.py`); or whether the run uses `--debug-uselessdata`.
+  - Changing model or training settings (learning rate, epochs, GPU count, etc.) reuses the existing feature cache.
+  - If a training run can't find its feature cache, it builds one itself, but that uses up GPU time.
 
 
 
