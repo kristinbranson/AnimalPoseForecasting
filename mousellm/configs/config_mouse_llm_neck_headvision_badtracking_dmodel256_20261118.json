@@ -1,7 +1,10 @@
 {
-    "_comment": "MABe22 mouse triplets (round-1 pose files), trained with this repository's mousellm package (see mousellm/README.md): body frame at the neck (heading tail base to neck); vision of the other mice and of the walls from the head point, facing the nose, with the other mice projected from all keypoints but the tail middle and tip; touch from all keypoints but neck and center to the other mice's nose, ears, paws and tail; signed distance to the nearest wall per keypoint.  Otherwise as Adam Taylor's config_mouse_llm_bodycentric_wallvision_poseonly_dmodel256_20261116.json (d_model 256, contextl 256, 4-GPU linear learning-rate scaling with 4 warmup epochs).  Settings not here are in mousellm/config_mouse_llm_default.json.",
+    "_comment": "Eyrun Eyjolfsdottir's config_mouse_llm_neck_headvision_badtracking_dmodel256_20261118.json (configs/ in her copy of AnimalPoseForecasting), with mouse_feature_set added for this repository.  MABe22 mouse triplets (round-1 pose files), trained with this repository's mousellm package (see mousellm/README.md): body frame at the neck (heading tail base to neck); vision of the other mice and of the walls from the head point, facing the nose, with the other mice projected from all keypoints but the tail middle and tip; touch from all keypoints but neck and center to the other mice's nose, ears, paws and tail; signed distance to the nearest wall per keypoint.  Otherwise as Adam Taylor's config_mouse_llm_bodycentric_wallvision_poseonly_dmodel256_20261116.json (d_model 256, contextl 256, 4-GPU linear learning-rate scaling with 4 warmup epochs).  Settings not here are in mousellm/config_mouse_llm_default.json.",
 
     "animal": "mouse",
+
+    "_comment_mouse_feature_set": "Eyrun's features of 2026-11-18 (mousellm.config.FEATURE_SETS)",
+    "mouse_feature_set": "neck_headvision",
 
     "_comment_datadir": "official MABe22 round-1 splits with BadTracking labels (sandbox/mouse_mabe22_splits.py, sandbox/mouse_bad_tracking.py --add): train on combined = usertrain + testtrain, validate on test1; test2 is held out for evaluating simulation and the final probe scores",
     "datadir": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse-apf-ready-v3-mabe22-splits/round1",
