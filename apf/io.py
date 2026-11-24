@@ -369,6 +369,20 @@ def compute_scale_all_agents(data, compute_scale_per_agent):
     return scale_per_agent
 
 
+def flipped_track_ids(ids: np.ndarray, maxid: int) -> np.ndarray:
+    """ The track ids of the flipped copy of the data, for flip augmentation.
+
+    Args:
+        ids: The data's track ids, negative where an agent is untracked, any shape int array
+        maxid: The data's largest track id
+
+    Returns:
+        ids, with each track's id moved past maxid, so that a track and its flipped copy have different ids, and
+        untracked agents still untracked (offsetting those too would give them the id maxid, a real track's)
+    """
+    return np.where(ids >= 0, ids + maxid + 1, ids)
+
+
 def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_noise_params=None, keypointnames=None,
                          debug=False, n_frames_per_video=None, max_n_videos=None):
     # load data
@@ -477,7 +491,7 @@ def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_n
         data['videoidx'] = np.tile(data['videoidx'],(2,1))
         data['videoidx'][T:] += maxvideoidx + 1
         data['ids'] = np.tile(data['ids'],(2,1))
-        data['ids'][T:]+= maxid + 1
+        data['ids'][T:] = flipped_track_ids(data['ids'][T:], maxid)
         data['frames'] = np.tile(data['frames'],(2,1))
         data['X'] = np.tile(data['X'],(1,1,2,1))
         flip_agents(data['X'], keypointnames, inplace=True, t0=T)

@@ -12,6 +12,7 @@ import testing_utils  # puts this checkout first on sys.path; must precede the i
 import numpy as np
 
 from apf.data import flip_agents, flip_arena_bounds, get_flip_idx
+from apf.io import flipped_track_ids
 from experiments.mouse import BodyCentricKP, Sensory
 from mousellm import arena, convert_mabe22
 from mousellm.config import (
@@ -72,6 +73,14 @@ def test_flip_swaps_left_and_right():
     for i, name in enumerate(keypointnames):
         expected = name.replace('left', 'RIGHT').replace('right', 'left').replace('RIGHT', 'right')
         assert keypointnames[flipidx[i]] == expected
+
+
+def test_flipped_track_ids_leave_untracked_agents_untracked():
+    """ Flip augmentation gives each track's flipped copy a new id, and leaves untracked agents (-1) untracked. """
+    ids = np.array([[0, -1, 2], [1, -1, 2]])
+    flipped = flipped_track_ids(ids, maxid=2)
+    assert np.array_equal(flipped, [[3, -1, 5], [4, -1, 5]])
+    assert np.array_equal(ids, [[0, -1, 2], [1, -1, 2]])
 
 
 def test_vision_sees_a_mouse_ahead():
