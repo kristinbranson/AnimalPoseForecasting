@@ -53,16 +53,15 @@ import argparse  # noqa: E402
 import copy  # noqa: E402
 import glob  # noqa: E402
 import hashlib  # noqa: E402
-import json  # noqa: E402
 import re  # noqa: E402
 import shlex  # noqa: E402
 import shutil  # noqa: E402
-import tempfile  # noqa: E402
 import time  # noqa: E402
 
 import numpy as np  # noqa: E402
 
 from evaluation import animals  # noqa: E402
+from evaluation.utils import read_json, save_npz, write_json  # noqa: E402
 
 DEFAULT_OUT_ROOT = os.environ.get('APF_EVAL_OUT_ROOT',
                                   "/groups/branson/home/eyjolfsdottire/AnimalPoseForecastingData/paper_eval")
@@ -111,27 +110,6 @@ def run_name(config_path, model_path):
     config_name = os.path.splitext(os.path.basename(config_path))[0]
     model_name = os.path.splitext(os.path.basename(model_path))[0]
     return f"{config_name}_{model_name}"
-
-
-def read_json(path):
-    with open(path) as f:
-        return json.load(f)
-
-
-def write_json(path, data):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.tmp_', suffix='.json')
-    with os.fdopen(fd, 'w') as f:
-        json.dump(data, f, indent=2, default=lambda o: o.tolist() if hasattr(o, 'tolist') else str(o))
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, path)
-
-
-def save_npz(path, **arrays):
-    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.tmp_', suffix='.npz')
-    os.close(fd)
-    np.savez_compressed(tmp, **arrays)
-    os.replace(tmp, path)
 
 
 def stages_of(profile):
@@ -192,9 +170,9 @@ class Run:
 
     def config(self):
         """The config with the model's stored config and dataset_params overlaid."""
-        from evaluation import cache_hidden
-        cache_hidden.set_package(self.profile.PACKAGE)
-        return cache_hidden.load_config(self.config_path, self.model_path)
+        from evaluation import loading
+        loading.set_package(self.profile.PACKAGE)
+        return loading.load_config(self.config_path, self.model_path)
 
     def data_paths(self, config=None):
         """(training data file, test data file): --train_data / --test_data, or the config's intrainfile and the
@@ -255,7 +233,7 @@ def windows_for(run, track_array):
 def stage_simulate(run, shard):
     import torch
     from apf.simulation import simulate
-    from evaluation import cache_hidden
+    from evaluation import loading
     from evaluation.windows import enumerate_windows
 
     s = run.settings
@@ -263,7 +241,7 @@ def stage_simulate(run, shard):
     config = run.config()
     _, test_path = run.data_paths(config)
     t0 = time.time()
-    dataset, data = cache_hidden.load_dataset(config, test_path)
+    dataset, data = loading.load_dataset(config, test_path)
     contextl = dataset.context_length
     windows = enumerate_windows(dataset, s['sim_len'], s['first_sim_frame'], s['stride'])
     if run.info.get('max_windows'):  # testing
@@ -285,7 +263,7 @@ def stage_simulate(run, shard):
     if todo:
         device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         torch.set_float32_matmul_precision('highest')  # full float32, as the paper's simulations
-        model = cache_hidden.load_model(config, dataset, run.model_path, device)
+        model = loading.load_model(config, dataset, run.model_path, device)
         for n, (k, w) in enumerate(todo):
             t1 = time.time()
             seed = s['sim_seed'] * 1_000_003 + k

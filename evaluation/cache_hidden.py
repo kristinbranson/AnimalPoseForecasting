@@ -11,19 +11,13 @@ recomputed from the data, so any data file can be used. Without --data, the conf
 cached. Flip augmentation (mirrored copies of every fly) follows the config unless --augment_flip on/off is given;
 e.g. cache the probe training set with flips and the probe test set without.
 
-Output, per data file, in CACHE_DIR/<data file name>/:
-    rows.npz         agent, frame (int32): row i of every layer file is the window ending at frame[i] of agent[i]
-    layer_XX.npy     (n_rows, d_model) float32, one per requested layer; np.load(path, mmap_mode='r')
-    labels.npy       (n_rows, n_categories) int8 behavior labels of each row: 1, 0, or -1 for unlabeled
-    labels_continuous.npy  only if some categories are continuous (e.g. the MABe22 mice's experiment_day and
-                     time_of_day; --continuous_categories): (n_rows, n_continuous) float32 values, NaN for unlabeled,
-                     columns as meta.json's 'continuous_categories'. Their labels.npy columns are -1.
-    meta.json        what was cached and how, including the category names (columns of labels.npy)
-    done/unit_XXXXX  progress markers; rerunning the same command resumes after a crash or walltime kill
+Output, per data file, in CACHE_DIR/<data file name>/: the files described in evaluation/cache_store.py (rows,
+one layer_XX.npy per requested layer, labels, meta.json, and done/ progress markers). Rerunning the same command
+resumes after a crash or walltime kill.
 
-Configs are read, and datasets built, by the package named by --package (or $APF_PACKAGE; default flyllm): its
-config.read_config (or animals.read_config, if it has one) and prepare.init_datasets. Set APF_CODE_ROOT to a checkout of
-AnimalPoseForecasting to take apf/ and that package from there instead of from this repository.
+Configs are read, and datasets built, by the package named by --package (or $APF_PACKAGE; default flyllm), see
+evaluation/loading.py. Set APF_CODE_ROOT to a checkout of AnimalPoseForecasting to take apf/ and that package from
+there instead of from this repository.
 
 All GPUs visible to the job are used: the data is loaded once, then one process per GPU is forked, sharing the
 data arrays. On the Janelia cluster, e.g.:
@@ -39,17 +33,13 @@ if _THIS_ROOT not in sys.path:
 
 from evaluation.lsf import limit_threads_to_lsf_slots  # noqa: E402
 
-APF_PACKAGE = os.environ.get('APF_PACKAGE', 'flyllm')  # the package that reads configs and builds datasets
 _REPO_ROOT = os.environ.get('APF_CODE_ROOT') or _THIS_ROOT
 if _REPO_ROOT != _THIS_ROOT:
-    sys.path.insert(0, _REPO_ROOT)  # its apf/ and APF_PACKAGE come first
+    sys.path.insert(0, _REPO_ROOT)  # its apf/ and animal package come first
 
 limit_threads_to_lsf_slots()  # before numpy and torch are imported
 
 import argparse
-import errno
-import importlib
-import json
 import math
 import multiprocessing as mp
 import time
@@ -59,87 +49,14 @@ import torch
 from numpy.lib.format import open_memmap
 from numpy.lib.stride_tricks import sliding_window_view
 
+from evaluation import loading
+from evaluation.cache_store import layer_path, unit_marker
+from evaluation.utils import read_json, write_json
+
 
 # ---------------------------------------------------------------------------
 # Data
 # ---------------------------------------------------------------------------
-
-def set_package(name):
-    """Use package `name` (e.g. flyllm) to read configs and build datasets."""
-    global APF_PACKAGE
-    APF_PACKAGE = name
-
-
-def load_config(config_path, model_path):
-    """Config with the model's stored config and dataset_params overlaid (as flyllm.prepare.init_config does).
-
-    The checkpoint is loaded on the CPU, so CUDA is not initialized before the GPU workers are forked.
-    """
-    from apf.io import load_config_from_model_file
-    try:
-        read_config = importlib.import_module(f"{APF_PACKAGE}.animals").read_config  # packages for several animals
-    except (ImportError, AttributeError):
-        read_config = importlib.import_module(f"{APF_PACKAGE}.config").read_config
-    config = read_config(config_path)
-    state = torch.load(model_path, map_location='cpu', weights_only=False)
-    load_config_from_model_file(loadmodelfile=model_path, config=config, state=state)
-    del state
-    params = config.get('dataset_params')
-    if not params or 'inputs' not in params or 'labels' not in params:
-        raise ValueError(f"{model_path} does not store dataset_params with inputs and labels")
-    return config
-
-
-def same_params(a, b):
-    """Whether two (nested) dataset_params are equal, comparing arrays by value."""
-    if isinstance(a, dict) or isinstance(b, dict):
-        return isinstance(a, dict) and isinstance(b, dict) and a.keys() == b.keys() and \
-            all(same_params(a[k], b[k]) for k in a)
-    if isinstance(a, (np.ndarray, np.number, float, int)) or isinstance(b, (np.ndarray, np.number, float, int)):
-        a, b = np.asarray(a), np.asarray(b)
-        if a.shape != b.shape:
-            return False
-        if a.dtype.kind in 'fc' and b.dtype.kind in 'fc':
-            return np.array_equal(a, b, equal_nan=True)
-        if a.dtype == object or b.dtype == object:
-            return all(same_params(x, y) for x, y in zip(a.ravel(), b.ravel()))
-        return np.array_equal(a, b)
-    if isinstance(a, (list, tuple)) or isinstance(b, (list, tuple)):
-        return isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)) and len(a) == len(b) and \
-            all(same_params(x, y) for x, y in zip(a, b))
-    if hasattr(a, '__dict__') and not isinstance(a, type):
-        return type(a) is type(b) and same_params(vars(a), vars(b))
-    return a == b
-
-
-def load_dataset(config, data_path):
-    """Dataset for data_path, normalized/binned with config['dataset_params'] (those of the model).
-
-    init_datasets sets config['dataset_params'] to the new dataset's get_params(); they must equal the model's.
-    The model's params are put back afterwards, so the next data file is also built from them.
-    """
-    init_datasets = importlib.import_module(f"{APF_PACKAGE}.prepare").init_datasets
-    model_params = config['dataset_params']
-    config['invalfile'] = data_path
-    for attempt in range(5):
-        try:
-            res = init_datasets(config=config, needtraindata=False, needvaldata=True, res={'config': config},
-                                debug_uselessdata=False)
-            break
-        except OSError as e:
-            # NFS "stale file handle": another job replaced the shared dataset cache file while it was being read
-            if e.errno != errno.ESTALE or attempt == 4:
-                raise
-            print(f"Stale file handle reading the dataset cache ({e}); retrying in 60s", flush=True)
-            time.sleep(60)
-    data_params = config['dataset_params']
-    config['dataset_params'] = model_params
-    if not same_params(model_params, data_params):
-        raise RuntimeError(f"The dataset built for {data_path} does not use the model's dataset_params")
-    dataset = res['val_dataset']
-    assert not dataset.flatten, "Flattened datasets are not supported"
-    return dataset, res['val_data']
-
 
 def unique_categories(categories):
     """Makes category names unique by appending underscores (e.g. 'control' appears twice in some files)."""
@@ -152,23 +69,15 @@ def unique_categories(categories):
     return unique
 
 
-DEFAULT_CONTINUOUS_CATEGORIES = ['experiment_day', 'time_of_day']  # the MABe22 mice's regression tasks
-
-
-def row_labels(data, agents, frames, continuous=()):
-    """Labels of the rows: (n_rows, n_categories) int8 1, 0, or -1 where unlabeled (and for the continuous
-    categories), and (n_rows, len(continuous)) float32 values of the continuous categories, NaN where unlabeled."""
+def row_labels(data, agents, frames):
+    """Labels of the rows: (n_rows, n_categories) int8 1, 0, or -1 where unlabeled."""
     labels = data['labels']  # (n_categories, n_frames, n_agents), same indexing as the dataset arrays
     out = np.full((len(frames), labels.shape[0]), -1, np.int8)
-    values = np.full((len(frames), len(continuous)), np.nan, np.float32)
     for c in range(labels.shape[0]):
         y = labels[c, frames, agents]
-        if c in continuous:
-            values[:, list(continuous).index(c)] = y
-            continue
         out[y == 1, c] = 1
         out[y == 0, c] = 0
-    return out, values
+    return out
 
 
 def window_rows(dataset):
@@ -218,16 +127,6 @@ class WindowBatches(torch.utils.data.Dataset):
 # Model
 # ---------------------------------------------------------------------------
 
-def load_model(config, dataset, model_path, device):
-    from apf.io import load_model as load_weights
-    from apf.models import TransformerModel, initialize_model
-    model, _ = initialize_model(config, dataset, device)
-    assert type(model) is TransformerModel, f"Unsupported model class {type(model).__name__}"
-    load_weights(model_path, model, device, weights_only=False)
-    model.eval()
-    return model
-
-
 N_FLOAT32_LAYERS_UNDER_AUTOCAST = 1  # see hidden_last
 
 
@@ -265,18 +164,8 @@ def hidden_last(model, x, layers, mask, autocast_dtype=None):
 # Output store
 # ---------------------------------------------------------------------------
 
-def layer_path(out_dir, layer):
-    return os.path.join(out_dir, f"layer_{layer:02d}.npy")
-
-
-def unit_marker(out_dir, unit):
-    return os.path.join(out_dir, 'done', f"unit_{unit:05d}")
-
-
 def save_labels(out_dir, labels):
-    np.save(os.path.join(out_dir, 'labels.npy'), labels[0])
-    if labels[1].shape[1]:
-        np.save(os.path.join(out_dir, 'labels_continuous.npy'), labels[1])
+    np.save(os.path.join(out_dir, 'labels.npy'), labels)
 
 
 def prepare_store(out_dir, meta, agents, frames, labels, overwrite):
@@ -284,8 +173,7 @@ def prepare_store(out_dir, meta, agents, frames, labels, overwrite):
     os.makedirs(os.path.join(out_dir, 'done'), exist_ok=True)
     meta_path = os.path.join(out_dir, 'meta.json')
     if os.path.exists(meta_path) and not overwrite:
-        with open(meta_path) as f:
-            old = json.load(f)
+        old = read_json(meta_path)
         keys = ['model_path', 'data_path', 'layers', 'n_rows', 'd_model', 'contextl', 'unit_rows', 'autocast',
                 'augment_flip', 'causal_mask']
         old.setdefault('causal_mask', True)  # caches written before the option existed were causal
@@ -301,8 +189,7 @@ def prepare_store(out_dir, meta, agents, frames, labels, overwrite):
                 os.remove(layer_path(out_dir, layer))
         np.savez(os.path.join(out_dir, 'rows.npz'), agent=agents, frame=frames)
         save_labels(out_dir, labels)
-        with open(meta_path, 'w') as f:
-            json.dump(meta, f, indent=2)
+        write_json(meta_path, meta)
     if not os.path.exists(os.path.join(out_dir, 'labels.npy')):
         save_labels(out_dir, labels)
     for layer in meta['layers']:
@@ -336,7 +223,7 @@ def run_worker(gpu, n_workers, ctx):
         torch.set_float32_matmul_precision(precision)
         torch.backends.cudnn.allow_tf32 = precision != 'highest'
         print(f"[worker {gpu}] autocast={ctx['autocast']}, float32 matmul precision={precision}", flush=True)
-    model = load_model(ctx['config'], dataset, ctx['model_path'], device)
+    model = loading.load_model(ctx['config'], dataset, ctx['model_path'], device)
     mask = (torch.nn.Transformer.generate_square_subsequent_mask(dataset.context_length, device=device)
             if ctx['causal_mask'] else None)
     autocast_dtype = {'off': None, 'tf32': None, 'bf16': torch.bfloat16}[ctx['autocast']]
@@ -417,16 +304,14 @@ def main(argv=None):
                         "flyllm)")
     p.add_argument('--max_rows', type=int, default=None, help="only this many rows, evenly spaced, for testing")
     p.add_argument('--overwrite', action='store_true', help="discard an existing cache instead of resuming")
-    p.add_argument('--continuous_categories', nargs='*', default=DEFAULT_CONTINUOUS_CATEGORIES,
-                   help="categories with continuous labels, saved in labels_continuous.npy")
     p.add_argument('--no_causal_mask', action='store_true',
                    help="full attention within each window, as the paper's caching script did (for comparison only; "
                         "not how the model ran in training)")
     args = p.parse_args(argv)
     if args.package is not None:
-        set_package(args.package)
+        loading.set_package(args.package)
 
-    config = load_config(args.config_path, args.model_path)
+    config = loading.load_config(args.config_path, args.model_path)
     if args.dataset_cache_dir is not None:
         config['dataset_cache_dir'] = args.dataset_cache_dir
     if args.augment_flip != 'config':
@@ -442,14 +327,13 @@ def main(argv=None):
         name = os.path.splitext(os.path.basename(data_path))[0]
         out_dir = os.path.join(args.hidden_cache_dir, name)
         t0 = time.time()
-        dataset, data = load_dataset(config, data_path)
+        dataset, data = loading.load_dataset(config, data_path)
         agents, frames = window_rows(dataset)
         if args.max_rows is not None and args.max_rows < len(frames):
             keep = np.unique(np.linspace(0, len(frames) - 1, args.max_rows).astype(int))  # spread over all flies
             agents, frames = agents[keep], frames[keep]
         categories = unique_categories(data['categories'])
-        continuous = [c for c, name in enumerate(categories) if name in args.continuous_categories]
-        labels = row_labels(data, agents, frames, continuous)
+        labels = row_labels(data, agents, frames)
         del data
         meta = {
             'config_path': os.path.abspath(args.config_path), 'model_path': os.path.abspath(args.model_path),
@@ -457,7 +341,6 @@ def main(argv=None):
             'd_model': int(config['d_model']), 'contextl': int(dataset.context_length),
             'unit_rows': args.unit_rows, 'autocast': args.autocast, 'dtype': 'float32',
             'augment_flip': augment_flip, 'categories': categories,
-            'continuous_categories': [categories[c] for c in continuous],
             'causal_mask': not args.no_causal_mask,
             'position': 'last position of each ' + ('causal' if not args.no_causal_mask else 'unmasked') + ' window',
         }
@@ -473,18 +356,6 @@ def main(argv=None):
         run_all(ctx, n_gpus)
         print(f"{name}: done in {time.time() - t0:.0f}s", flush=True)
         del dataset, ctx
-
-
-def load_cache(out_dir, layer):
-    """(agents, frames, hidden memmap) of a finished cache directory."""
-    rows = np.load(os.path.join(out_dir, 'rows.npz'))
-    with open(os.path.join(out_dir, 'meta.json')) as f:
-        meta = json.load(f)
-    n_units = math.ceil(meta['n_rows'] / meta['unit_rows'])
-    missing = [u for u in range(n_units) if not os.path.exists(unit_marker(out_dir, u))]
-    if missing:
-        raise RuntimeError(f"{out_dir} is incomplete ({len(missing)}/{n_units} units missing)")
-    return rows['agent'], rows['frame'], np.load(layer_path(out_dir, layer), mmap_mode='r')
 
 
 if __name__ == '__main__':

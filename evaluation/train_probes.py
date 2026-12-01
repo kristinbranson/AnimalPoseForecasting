@@ -12,13 +12,8 @@ min_epochs=5, max_epochs=100): per behavior class, a linear classifier with a si
     each epoch: shuffle both sides and step through n_min of each, half a batch of each per step
     epochs: max_epochs, or for 2*n_min > 100000: 25000 // (n_min // half batch), clipped to [min_epochs, max_epochs]
 Test scores: F1, balanced accuracy and MCC at threshold 0.5 (plus average precision); group scores average them over
-the classes of each group in the --group_set (ACTION_GROUPS for the flies, MOUSE_GROUPS_* for the MABe22 mice), or of
---categories (one group named 'selected').
-
-Continuous categories (a cache's 'continuous_categories', e.g. the mice's experiment_day and time_of_day, which
-MABe22 scores with MSE) get a ridge regression probe instead, as the MABe22 evaluation (sklearn Ridge, alpha 1.0,
-unpenalized intercept), solved in closed form on all labeled training rows; it is scored with the test MSE (also
-reported: R^2 and the MSE of predicting the training mean). Groups of them report mean_mse.
+the classes of each group in the --group_set (GROUP_SETS, e.g. ACTION_GROUPS for the flies), or of --categories (one
+group named 'selected').
 
 To be fast, all classes are trained together: each step gathers every active class's batch, and the gradients and
 Adam updates are computed per class (independent probes, each with its own Adam step count, as if trained
@@ -35,7 +30,6 @@ and in OUT_DIR/layer_XX/:
     results.csv    the per-class table
     losses.json    per class, the mean training loss of each epoch
     test_scores.npy  optional (--save_scores): (n_test_rows, n_classes) float16 probabilities, NaN where unlabeled
-    test_predictions_continuous.npy  optional (--save_scores): (n_test_rows, n_continuous) float32 ridge predictions
 With several test caches (TRAIN_CACHE TEST_CACHE1 TEST_CACHE2 ... OUT_DIR), the probes are trained once and each test
 cache is scored separately, into OUT_DIR/<test cache directory name>/ (class_counts.* and layer_XX/ as above).
 """
@@ -52,7 +46,6 @@ limit_threads_to_lsf_slots()  # before numpy and torch are imported
 
 import argparse
 import csv
-import json
 import math
 import queue
 import threading
@@ -61,6 +54,10 @@ import time
 import numpy as np
 import torch
 from sklearn.metrics import average_precision_score
+
+from evaluation.cache_store import (cache_layers, check_complete, iter_blocks, layer_array, layer_tag, read_meta,
+                                    read_rows)
+from evaluation.utils import write_json
 
 ACTION_GROUPS = {
     'fly_type': [
@@ -90,82 +87,10 @@ ACTION_GROUPS = {
 }
 
 
-# MABe22 mouse triplets (Sun et al. 2023, Table 2 and Table 6): Exp. day and Time of day are scored with MSE, the
-# rest with F1; "Mouse manual behaviors consist of chase, huddle, face sniff, anal sniff".
-# round2 (the video round, whose numbers the paper's mouse table reports) re-annotated these four behaviors on 400
-# sequences with their own split (the round2_behaviors files): 'manual' there.
-MOUSE_CONDITION_GROUPS = {'exp_day': ['experiment_day'], 'time_of_day': ['time_of_day'], 'strain': ['strain'],
-                          'lights': ['lights']}
-# The original 13-task labels (both rounds): chases, huddles, oral_oral_contact (face sniff) and
-# oral_genital_contact (anal sniff) are the paper's four manual behaviors; the other five are not in its table.
-MOUSE_ORIGINAL_MANUAL = {'manual_original': ['chases', 'huddles', 'oral_oral_contact', 'oral_genital_contact'],
-                         'other_behaviors': ['approaches', 'close', 'contact', 'oral_ear_contact', 'watching']}
-# Table 16 (Appendix F) of the MABe22 paper: the trajectory benchmark on round1 (the keypoint challenge), with the
-# same PCA / TVAE / T-Perceiver / T-GPT methods as its fly table, plus T-PointNet and T-BERT. "Movement consists of
-# approach and chase behaviors, and Contact consists of close, contact, huddle, oral-ear contact, oral-genital contact,
-# and oral-oral contact behaviors."
-MOUSE_TRAJECTORY_GROUPS = {
-    'exp_day': ['experiment_day'], 'time_of_day': ['time_of_day'], 'strain': ['strain'],
-    'movement': ['approaches', 'chases'],
-    'contact': ['close', 'contact', 'huddles', 'oral_ear_contact', 'oral_genital_contact', 'oral_oral_contact'],
-    'watching': ['watching'], 'lights': ['lights'],
-}
+# The probe groups of each animal; an animal profile names its set with PROBE_GROUP_SET
 GROUP_SETS = {
     'fly': ACTION_GROUPS,
-    'mouse_trajectory': MOUSE_TRAJECTORY_GROUPS,                         # round1 files: Table 16's columns
-    'mouse': {**MOUSE_CONDITION_GROUPS, **MOUSE_ORIGINAL_MANUAL},        # round1 or round2 files
-    'mouse_behaviors': {'manual': ['chase', 'three_huddle', 'face_sniff', 'anal_sniff']},  # round2_behaviors files
 }
-
-
-# ---------------------------------------------------------------------------
-# Cache access
-# ---------------------------------------------------------------------------
-
-def read_meta(cache_dir):
-    with open(os.path.join(cache_dir, 'meta.json')) as f:
-        return json.load(f)
-
-
-def check_complete(cache_dir, meta):
-    n_units = math.ceil(meta['n_rows'] / meta['unit_rows'])
-    missing = [u for u in range(n_units) if not os.path.exists(os.path.join(cache_dir, 'done', f'unit_{u:05d}'))]
-    if missing:
-        raise RuntimeError(f"{cache_dir} is incomplete ({len(missing)}/{n_units} units missing)")
-
-
-def layer_tag(layer):
-    """File/folder name of a layer: 4 -> '04', and derived layers such as '4.5' -> '04.5'."""
-    head, _, tail = str(layer).partition('.')
-    return f"{int(head):02d}" + (f".{tail}" if tail else '')
-
-
-def cache_layers(meta):
-    """Layer names in a cache: the model's layers, and derived ones (e.g. a bottleneck '4.5')."""
-    return [str(l) for l in meta['layers']] + list(meta.get('derived_layers', {}))
-
-
-def layer_array(cache_dir, layer):
-    return np.load(os.path.join(cache_dir, f'layer_{layer_tag(layer)}.npy'), mmap_mode='r')
-
-
-def read_rows(array, rows, block=1 << 16):
-    """array[rows] for sorted rows, reading the memmap block by block (sequential reads, skipping empty blocks)."""
-    out = np.empty((len(rows), array.shape[1]), np.float32)
-    starts = np.searchsorted(rows, np.arange(0, array.shape[0] + block, block))
-    for b in range(len(starts) - 1):
-        i0, i1 = starts[b], starts[b + 1]
-        if i1 > i0:
-            chunk = np.asarray(array[b * block:(b + 1) * block])
-            out[i0:i1] = chunk[rows[i0:i1] - b * block]
-    return out
-
-
-def iter_blocks(array, rows, block=1 << 18):
-    """Yields (start index into rows, features array[rows[start:start+block]]) for sorted rows."""
-    for i in range(0, len(rows), block):
-        r = rows[i:i + block]
-        yield i, np.asarray(array[r[0]:r[-1] + 1])[r - r[0]]
 
 
 # ---------------------------------------------------------------------------
@@ -395,51 +320,43 @@ def nan_mean(values):
     return float(np.mean(values)) if values else float('nan')
 
 
-def ridge_probes(array, rows, Y, alpha, device):
-    """Ridge regression (sklearn.linear_model.Ridge: penalty alpha * |w|^2, unpenalized intercept) of each column
-    of Y (n_rows, K) on the features array[rows], each on its own non-NaN rows, solved in closed form in float64.
-    Streams the features from the memmap. Returns W (K, d), b (K,) numpy arrays."""
-    K, d = Y.shape[1], array.shape[1]
-    XtX = torch.zeros(K, d, d, dtype=torch.float64, device=device)
-    Xs = torch.zeros(K, d, dtype=torch.float64, device=device)
-    Xty = torch.zeros(K, d, dtype=torch.float64, device=device)
-    ys = torch.zeros(K, dtype=torch.float64, device=device)
-    n = torch.zeros(K, dtype=torch.float64, device=device)
-    for i, x in iter_blocks(array, rows):
-        x = torch.as_tensor(x, device=device, dtype=torch.float64)
-        y = torch.as_tensor(Y[i:i + len(x)], device=device, dtype=torch.float64)
-        for k in range(K):
-            ok = ~torch.isnan(y[:, k])
-            xk, yk = x[ok], y[ok, k]
-            XtX[k] += xk.T @ xk
-            Xs[k] += xk.sum(0)
-            Xty[k] += xk.T @ yk
-            ys[k] += yk.sum()
-            n[k] += ok.sum()
-    W, b = np.zeros((K, d)), np.zeros(K)
-    eye = torch.eye(d, dtype=torch.float64, device=device)
-    for k in range(K):
-        mu, ybar = Xs[k] / n[k], ys[k] / n[k]
-        A = XtX[k] - n[k] * torch.outer(mu, mu) + alpha * eye
-        w = torch.linalg.solve(A, Xty[k] - n[k] * mu * ybar)
-        W[k], b[k] = w.cpu().numpy(), float(ybar - mu @ w)
-    return W, b
+def group_scores(group_map, per_class, verbose=True):
+    """Per group: the mean test F1, balanced accuracy, AP and MCC over its classes that have test scores."""
+    groups = {}
+    for group, names in group_map.items():
+        members = [n for n in names if n in per_class and per_class[n]['test'] is not None]
+        groups[group] = {
+            'mean_f1': nan_mean([per_class[n]['test']['f1'] for n in members]),
+            'mean_balanced_accuracy': nan_mean([per_class[n]['test']['balanced_accuracy'] for n in members]),
+            'mean_average_precision': nan_mean([per_class[n]['test']['average_precision'] for n in members]),
+            'mean_mcc': nan_mean([per_class[n]['test']['mcc'] for n in members]),
+            'classes': members,
+            'missing': [n for n in names if n not in members],
+        }
+        if verbose and members:
+            print(f"  group {group:16s} mean test F1 {groups[group]['mean_f1']:.3f}  "
+                  f"BA {groups[group]['mean_balanced_accuracy']:.3f}  "
+                  f"AP {groups[group]['mean_average_precision']:.3f}  MCC {groups[group]['mean_mcc']:.3f}  "
+                  f"({len(members)} classes)")
+    return groups
 
 
-def ridge_predict(array, rows, W, b, device):
-    out = []
-    Wt = torch.as_tensor(W.T, device=device)
-    with torch.no_grad():
-        for _, x in iter_blocks(array, rows):
-            out.append((torch.as_tensor(x, device=device, dtype=torch.float64) @ Wt).cpu().numpy() + b)
-    return np.concatenate(out) if out else np.zeros((0, len(b)))
-
-
-def regression_metrics(y, pred, train_mean):
-    mse = float(np.mean((pred - y) ** 2))
-    base = float(np.mean((train_mean - y) ** 2))
-    return {'mse': mse, 'r2': 1 - mse / float(np.var(y)) if np.var(y) > 0 else float('nan'),
-            'mse_predicting_train_mean': base, 'n': int(len(y))}
+def save_results_csv(path, per_class, group_map):
+    """The per-class table of results.json."""
+    with open(path, 'w', newline='') as f:
+        w = csv.writer(f)
+        w.writerow(['class', 'group', 'test_f1', 'test_balanced_accuracy', 'test_precision', 'test_recall',
+                    'test_average_precision', 'test_mcc', 'train_f1', 'batch_size', 'n_epochs', 'n_steps',
+                    'n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg'])
+        for name, r in per_class.items():
+            te = r['test'] or {}
+            group = next(g for g, names in group_map.items() if name in names)
+            w.writerow([name, group] +
+                       [te.get(k, '') for k in ['f1', 'balanced_accuracy', 'precision', 'recall',
+                                                'average_precision', 'mcc']] +
+                       [r['train']['f1'], r['schedule']['batch_size'], r['schedule']['n_epochs'],
+                        r['schedule']['n_steps'], r['n_train_pos'], r['n_train_neg'], r['n_test_pos'],
+                        r['n_test_neg']])
 
 
 # ---------------------------------------------------------------------------
@@ -478,9 +395,9 @@ def save_class_table(args, counts, out_dir, test_cache):
         print(f"{name:45s} {e['group']:16s} {e.get('n_train_pos', '-'):>10} {e.get('n_train_neg', '-'):>10} "
               f"{e.get('n_test_pos', '-'):>10} {e.get('n_test_neg', '-'):>10}  "
               f"{'yes' if e['trained'] else 'NO: ' + e['skip_reason']}")
-    with open(os.path.join(out_dir, 'class_counts.json'), 'w') as f:
-        json.dump({'train_cache': os.path.abspath(args.train_cache), 'test_cache': os.path.abspath(test_cache),
-                   'min_labeled': args.min_labeled, 'classes': counts}, f, indent=2)
+    write_json(os.path.join(out_dir, 'class_counts.json'),
+               {'train_cache': os.path.abspath(args.train_cache), 'test_cache': os.path.abspath(test_cache),
+                'min_labeled': args.min_labeled, 'classes': counts})
     with open(os.path.join(out_dir, 'class_counts.csv'), 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['class', 'group', 'n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg', 'trained',
@@ -504,12 +421,8 @@ def main(argv=None):
     p.add_argument('--layers', nargs='+', default=None,
                    help="layer names, e.g. 4 9 or a derived layer such as 4.5 (default: every layer in all caches)")
     p.add_argument('--group_set', default='fly', choices=list(GROUP_SETS),
-                   help="which groups --groups names: the flies' (ACTION_GROUPS); the MABe22 mice's: Table 16's "
-                        "trajectory-benchmark groups for round1 ('mouse_trajectory'), Table 5's condition tasks for "
-                        "round2 plus the original behavior labels ('mouse'), or the round2 re-annotated manual "
-                        "behaviors ('mouse_behaviors')")
+                   help="the animal's probe groups (GROUP_SETS), which --groups names")
     p.add_argument('--groups', nargs='+', default=None, help="groups of the --group_set (default: all of them)")
-    p.add_argument('--ridge_alpha', type=float, default=1.0, help="ridge penalty of the continuous categories' probes")
     p.add_argument('--categories', nargs='+', default=None,
                    help="train these categories instead of --groups, reported as one group named 'selected'")
     p.add_argument('--lr', type=float, default=1e-4)
@@ -520,8 +433,7 @@ def main(argv=None):
     p.add_argument('--features_on', choices=['auto', 'gpu', 'cpu'], default='auto',
                    help="where to keep the training features: the GPU if they fit (auto), or CPU memory")
     p.add_argument('--save_scores', action='store_true',
-                   help="also save the test probabilities (test_scores.npy) and the continuous categories' test "
-                        "predictions (test_predictions_continuous.npy), per row of the test cache")
+                   help="also save the test probabilities (test_scores.npy), per row of the test cache")
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--device', default='cuda')
     p.add_argument('--overwrite', action='store_true')
@@ -547,7 +459,7 @@ def main(argv=None):
     for t in tests:
         t['meta'] = read_meta(t['cache'])
         check_complete(t['cache'], t['meta'])
-        for key in ['model_path', 'autocast', 'contextl', 'categories', 'continuous_categories']:
+        for key in ['model_path', 'autocast', 'contextl', 'categories']:
             if train_meta.get(key) != t['meta'].get(key):
                 raise ValueError(f"Train and test cache {t['cache']} differ in {key}: {train_meta.get(key)} vs "
                                  f"{t['meta'].get(key)}")
@@ -561,37 +473,17 @@ def main(argv=None):
     categories = train_meta['categories']
     train_labels = np.load(os.path.join(args.train_cache, 'labels.npy'))
 
-    # continuous categories: ridge regression probes
-    continuous = train_meta.get('continuous_categories', [])
-    requested = list(dict.fromkeys(n for names in args.group_map.values() for n in names))
-    reg_names = [n for n in requested if n in continuous]
-    reg = {}
-    if reg_names:
-        reg_cols = [continuous.index(n) for n in reg_names]
-        reg['train'] = np.load(os.path.join(args.train_cache, 'labels_continuous.npy'))[:, reg_cols]
-        reg['train_rows'] = np.flatnonzero((~np.isnan(reg['train'])).any(1))
-    binary_args = argparse.Namespace(**{**vars(args), 'group_map': {
-        g: [n for n in names if n not in continuous] for g, names in args.group_map.items()}})
-
     # the classes trained depend on the training labels only; the counts are per test cache
     for t in tests:
         t_labels = np.load(os.path.join(t['cache'], 'labels.npy'))
-        classes, counts = class_table(binary_args, categories, train_labels, t_labels)
-        if reg_names:
-            t['reg'] = np.load(os.path.join(t['cache'], 'labels_continuous.npy'))[:, reg_cols]
-            t['reg_rows'] = np.flatnonzero((~np.isnan(t['reg'])).any(1))
-            for k, name in enumerate(reg_names):
-                counts[name] = {'group': next(g for g, names in args.group_map.items() if name in names),
-                                'n_train_pos': int((~np.isnan(reg['train'][:, k])).sum()), 'n_train_neg': 0,
-                                'n_test_pos': int((~np.isnan(t['reg'][:, k])).sum()), 'n_test_neg': 0,
-                                'trained': True, 'skip_reason': None, 'continuous': True}
+        classes, counts = class_table(args, categories, train_labels, t_labels)
         print(f"test cache {t['name']}:")
         save_class_table(args, counts, t['out_root'], t['cache'])
         t['counts'] = counts
         t['all_labels'] = t_labels
     skipped = {n: e['skip_reason'] for n, e in tests[0]['counts'].items() if not e['trained']}
     cols = [categories.index(name) for name in classes]
-    if not classes and not reg_names:
+    if not classes:
         raise RuntimeError(f"No class has more than --min_labeled {args.min_labeled} positive and negative training rows "
                            f"(see {os.path.join(tests[0]['out_root'], 'class_counts.csv')})")
     train_labels = train_labels[:, cols]
@@ -607,9 +499,6 @@ def main(argv=None):
     test_counts = ', '.join(f"{t['name']} {len(t['rows'])}" for t in tests)
     print(f"{len(classes)} classes, layers {layers}; {len(train_rows)} training rows, test rows {test_counts}; "
           f"at most {max([s['n_steps'] for s in scheds], default=0)} steps", flush=True)
-    if reg_names:
-        print(f"{len(reg_names)} continuous categories (ridge, alpha {args.ridge_alpha}): {reg_names}; "
-              f"{len(reg['train_rows'])} training rows", flush=True)
     for name, s in zip(classes, scheds):
         print(f"  {name:45s} batch {s['batch_size']:3d}, {s['n_epochs']:3d} epochs x {s['steps_per_epoch']} steps")
 
@@ -621,39 +510,26 @@ def main(argv=None):
         t0 = time.time()
         print(f"layer {layer}: loading training features", flush=True)
         array = layer_array(args.train_cache, layer)
-        reg_train = {}
-        if reg_names:
-            Wr, br = ridge_probes(array, reg['train_rows'], reg['train'][reg['train_rows']], args.ridge_alpha, device)
-            train_pred = ridge_predict(array, reg['train_rows'], Wr, br, device)
-            for k, name in enumerate(reg_names):
-                ytr = reg['train'][reg['train_rows'], k]
-                oktr = ~np.isnan(ytr)
-                train_mean = float(ytr[oktr].mean())
-                reg_train[name] = (regression_metrics(ytr[oktr], train_pred[oktr, k], train_mean), train_mean,
-                                   int(oktr.sum()))
-        if not classes:
-            W, b, losses, t1, t2 = torch.zeros(0), torch.zeros(0), [], time.time(), time.time()
         gb = len(train_rows) * array.shape[1] * 4 / 1e9
         on_gpu = args.features_on == 'gpu'
         if args.features_on == 'auto' and device.type == 'cuda':
             free, _ = torch.cuda.mem_get_info(device)
             on_gpu = gb * 1e9 < free - 8e9
         print(f"layer {layer}: {gb:.1f} GB of training features, on the {'GPU' if on_gpu else 'CPU'}", flush=True)
-        if classes:
-            X = torch.from_numpy(read_rows(array, train_rows))
-            if on_gpu:
-                X = X.to(device)
-            t1 = time.time()
+        X = torch.from_numpy(read_rows(array, train_rows))
+        if on_gpu:
+            X = X.to(device)
+        t1 = time.time()
 
-            print(f"layer {layer}: training {len(classes)} probes", flush=True)
-            W, b, losses = train_probes(X, class_rows, scheds, args.lr, device, args.seed)
-            t2 = time.time()
+        print(f"layer {layer}: training {len(classes)} probes", flush=True)
+        W, b, losses = train_probes(X, class_rows, scheds, args.lr, device, args.seed)
+        t2 = time.time()
 
-            block = 1 << 18
-            train_probs = probabilities(((i, X[i:i + block]) for i in range(0, len(X), block)), W, b, device)
-            del X
-            train_metrics = [class_metrics(train_labels[train_rows[np.concatenate(class_rows[k])], k],
-                                           train_probs[np.concatenate(class_rows[k]), k]) for k in range(len(classes))]
+        block = 1 << 18
+        train_probs = probabilities(((i, X[i:i + block]) for i in range(0, len(X), block)), W, b, device)
+        del X
+        train_metrics = [class_metrics(train_labels[train_rows[np.concatenate(class_rows[k])], k],
+                                       train_probs[np.concatenate(class_rows[k]), k]) for k in range(len(classes))]
 
         for t, out_dir in zip(tests, out_dirs):
             ts = time.time()
@@ -661,26 +537,7 @@ def main(argv=None):
             counts, test_labels, test_rows, test_meta = t['counts'], t['labels'], t['rows'], t['meta']
             print(f"layer {layer}, test cache {t['name']}:", flush=True)
             per_class = {}
-            if reg_names:
-                pred = ridge_predict(layer_array(t['cache'], layer), t['reg_rows'], Wr, br, device)
-                for k, name in enumerate(reg_names):
-                    yte = t['reg'][t['reg_rows'], k]
-                    ok = ~np.isnan(yte)
-                    train_m, train_mean, n_train = reg_train[name]
-                    per_class[name] = {'continuous': True,
-                                       'test': regression_metrics(yte[ok], pred[ok, k], train_mean),
-                                       'train': train_m,
-                                       'ridge_alpha': args.ridge_alpha, 'n_train': n_train, 'n_test': int(ok.sum())}
-                    r = per_class[name]['test']
-                    print(f"  {name:45s} test MSE {r['mse']:.4f}  R2 {r['r2']:.3f}  (predicting the train mean: "
-                          f"{r['mse_predicting_train_mean']:.4f}; train MSE {train_m['mse']:.4f})")
-                np.savez(os.path.join(out_dir, 'ridge_probes.npz'), W=Wr, b=br, classes=np.array(reg_names))
-                if args.save_scores:
-                    full = np.full((test_meta['n_rows'], len(reg_names)), np.nan, np.float32)
-                    full[t['reg_rows']] = np.where(np.isnan(t['reg'][t['reg_rows']]), np.nan, pred)
-                    np.save(os.path.join(out_dir, 'test_predictions_continuous.npy'), full)
-            if classes:
-                test_probs = probabilities(iter_blocks(layer_array(t['cache'], layer), test_rows), W, b, device)
+            test_probs = probabilities(iter_blocks(layer_array(t['cache'], layer), test_rows), W, b, device)
             score_s = time.time() - ts
 
             for k, name in enumerate(classes):
@@ -694,59 +551,23 @@ def main(argv=None):
                 print(f"  {name:45s} test F1 {r.get('f1', float('nan')):.3f}  BA {r.get('balanced_accuracy', float('nan')):.3f}"
                       f"  (train F1 {train['f1']:.3f})")
 
-            groups = {}
-            for group, names in args.group_map.items():
-                members = [n for n in names if n in per_class and per_class[n]['test'] is not None]
-                bin_members = [n for n in members if not per_class[n].get('continuous')]
-                reg_members = [n for n in members if per_class[n].get('continuous')]
-                groups[group] = {
-                    'mean_f1': nan_mean([per_class[n]['test']['f1'] for n in bin_members]),
-                    'mean_balanced_accuracy': nan_mean([per_class[n]['test']['balanced_accuracy'] for n in bin_members]),
-                    'mean_average_precision': nan_mean([per_class[n]['test']['average_precision'] for n in bin_members]),
-                    'mean_mcc': nan_mean([per_class[n]['test']['mcc'] for n in bin_members]),
-                    'mean_mse': nan_mean([per_class[n]['test']['mse'] for n in reg_members]),
-                    'classes': members,
-                    'missing': [n for n in names if n not in members],
-                }
-                if bin_members:
-                    print(f"  group {group:16s} mean test F1 {groups[group]['mean_f1']:.3f}  "
-                          f"BA {groups[group]['mean_balanced_accuracy']:.3f}  "
-                          f"AP {groups[group]['mean_average_precision']:.3f}  MCC {groups[group]['mean_mcc']:.3f}  "
-                          f"({len(bin_members)} classes)")
-                if reg_members:
-                    print(f"  group {group:16s} mean test MSE {groups[group]['mean_mse']:.4f}  ({len(reg_members)} "
-                          f"continuous categories)")
+            groups = group_scores(args.group_map, per_class)
 
             settings = dict(vars(args))
             torch.save({'W': W.cpu(), 'b': b.cpu(), 'classes': classes, 'layer': layer, 'schedules': scheds,
                         'settings': settings, 'train_meta': train_meta, 'test_meta': test_meta},
                        os.path.join(out_dir, 'probes.pt'))
-            with open(os.path.join(out_dir, 'losses.json'), 'w') as f:
-                json.dump(dict(zip(classes, losses)), f)
-            if args.save_scores and classes:
+            write_json(os.path.join(out_dir, 'losses.json'), dict(zip(classes, losses)), indent=None)
+            if args.save_scores:
                 full = np.full((test_meta['n_rows'], len(classes)), np.nan, np.float16)
                 full[test_rows] = np.where(test_labels[test_rows] >= 0, test_probs, np.nan)
                 np.save(os.path.join(out_dir, 'test_scores.npy'), full)
-            with open(os.path.join(out_dir, 'results.csv'), 'w', newline='') as f:
-                w = csv.writer(f)
-                w.writerow(['class', 'group', 'test_f1', 'test_balanced_accuracy', 'test_precision', 'test_recall',
-                            'test_average_precision', 'test_mcc', 'train_f1', 'batch_size', 'n_epochs', 'n_steps',
-                            'n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg'])
-                for name, r in per_class.items():
-                    if r.get('continuous'):
-                        continue
-                    te = r['test'] or {}
-                    w.writerow([name, counts[name]['group']] +
-                               [te.get(k, '') for k in ['f1', 'balanced_accuracy', 'precision', 'recall',
-                                                        'average_precision', 'mcc']] +
-                               [r['train']['f1'], r['schedule']['batch_size'], r['schedule']['n_epochs'],
-                                r['schedule']['n_steps'], r['n_train_pos'], r['n_train_neg'], r['n_test_pos'],
-                                r['n_test_neg']])
-            with open(os.path.join(out_dir, 'results.json'), 'w') as f:
-                json.dump({'layer': layer, 'groups': groups, 'classes': per_class, 'skipped': skipped,
-                           'settings': settings, 'train_cache': os.path.abspath(args.train_cache),
-                           'test_cache': os.path.abspath(t['cache']),
-                           'times_s': {'load': t1 - t0, 'train': t2 - t1, 'score': score_s}}, f, indent=2)
+            save_results_csv(os.path.join(out_dir, 'results.csv'), per_class, args.group_map)
+            write_json(os.path.join(out_dir, 'results.json'),
+                       {'layer': layer, 'groups': groups, 'classes': per_class, 'skipped': skipped,
+                        'settings': settings, 'train_cache': os.path.abspath(args.train_cache),
+                        'test_cache': os.path.abspath(t['cache']),
+                        'times_s': {'load': t1 - t0, 'train': t2 - t1, 'score': score_s}})
             print(f"layer {layer}: load {t1 - t0:.0f}s, train {t2 - t1:.0f}s, score {score_s:.0f}s -> {out_dir}",
                   flush=True)
 

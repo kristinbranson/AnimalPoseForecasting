@@ -9,8 +9,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from evaluation import realism, windows  # noqa: E402
-from evaluation.cache_hidden import hidden_last, window_rows  # noqa: E402
+from evaluation import apply_probes, cache_store, realism, train_probes, utils, windows  # noqa: E402
+from evaluation.cache_hidden import hidden_last, prepare_store, window_rows  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -114,3 +114,71 @@ def test_hidden_last_matches_model_forward():
         mine = hidden_last(model, x, [0, 2], mask)
     for k, layer in enumerate([0, 2]):
         np.testing.assert_allclose(mine[k].numpy(), np.asarray(hidden[layer])[:, -1], rtol=1e-5, atol=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# cache files and probes
+# ---------------------------------------------------------------------------
+
+def test_write_json_and_save_npz(tmp_path):
+    path = tmp_path / 'sub' / 'a.json'
+    utils.write_json(str(path), {'x': np.arange(3), 'y': np.float32(1.5)})
+    assert utils.read_json(str(path)) == {'x': [0, 1, 2], 'y': 1.5}
+    utils.save_npz(str(tmp_path / 'b.npz'), a=np.ones(2))
+    assert np.load(tmp_path / 'b.npz')['a'].tolist() == [1, 1]
+    assert not [p for p in os.listdir(tmp_path) if p.startswith('.tmp_')]
+
+
+def write_cache(cache_dir, X, labels, categories, layer=5, unit_rows=100):
+    """A finished cache as cache_hidden.py writes it: prepare_store, then the hidden states and the unit markers."""
+    n = len(X)
+    meta = dict(model_path='model.pth', data_path=str(cache_dir), layers=[layer], n_rows=n, d_model=X.shape[1],
+                contextl=4, unit_rows=unit_rows, autocast='off', augment_flip=False, categories=categories,
+                causal_mask=True)
+    prepare_store(str(cache_dir), meta, np.zeros(n, np.int32), np.arange(n, dtype=np.int32), labels, overwrite=False)
+    out = np.load(cache_store.layer_path(str(cache_dir), layer), mmap_mode='r+')
+    out[:] = X
+    out.flush()
+    return meta
+
+
+def test_cache_written_and_read_back(tmp_path):
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(250, 8)).astype(np.float32)
+    labels = rng.integers(-1, 2, size=(250, 2)).astype(np.int8)
+    meta = write_cache(tmp_path, X, labels, ['a', 'b'])
+    with pytest.raises(RuntimeError, match='incomplete'):
+        cache_store.load_cache(str(tmp_path), 5)
+    for u in range(3):
+        open(cache_store.unit_marker(str(tmp_path), u), 'w').close()
+    agents, frames, hidden = cache_store.load_cache(str(tmp_path), 5)
+    np.testing.assert_array_equal(hidden, X)
+    assert frames.tolist() == list(range(250)) and cache_store.cache_layers(meta) == ['5']
+    rows = np.array([3, 7, 120, 249])
+    np.testing.assert_array_equal(cache_store.read_rows(hidden, rows, block=64), X[rows])
+    np.testing.assert_array_equal(np.concatenate([x for _, x in cache_store.iter_blocks(hidden, rows, block=3)]),
+                                  X[rows])
+
+
+def test_train_and_apply_probes(tmp_path):
+    """A probe learns a separable class; applying the saved probes to a cache gives train_probes' own test scores."""
+    rng = np.random.default_rng(0)
+    categories = ['easy', 'rare']
+    for name, n in [('train', 3000), ('val', 1000)]:
+        X = rng.normal(size=(n, 8)).astype(np.float32)
+        labels = np.full((n, 2), -1, np.int8)
+        labels[:, 0] = X[:, 0] > 0
+        labels[:10, 1] = 1
+        labels[10:20, 1] = 0
+        write_cache(tmp_path / name, X, labels, categories, unit_rows=n)
+        open(cache_store.unit_marker(str(tmp_path / name), 0), 'w').close()
+    out = tmp_path / 'probes'
+    train_probes.main([str(tmp_path / 'train'), str(tmp_path / 'val'), str(out), '--categories', *categories,
+                       '--min_epochs', '3', '--max_epochs', '3', '--lr', '0.05', '--device', 'cpu'])
+    trained = utils.read_json(str(out / 'layer_05' / 'results.json'))
+    assert trained['classes']['easy']['test']['mcc'] > 0.9 and 'rare' in trained['skipped']
+    sys.argv = ['apply_probes', str(out), str(tmp_path / 'val'), str(tmp_path / 'applied'), '--device', 'cpu']
+    apply_probes.main()
+    applied = utils.read_json(str(tmp_path / 'applied' / 'layer_05' / 'results.json'))
+    assert applied['classes']['easy']['test'] == trained['classes']['easy']['test']
+    assert applied['groups']['selected']['mean_mcc'] == trained['groups']['selected']['mean_mcc']

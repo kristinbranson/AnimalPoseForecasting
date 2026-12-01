@@ -37,10 +37,13 @@ and the summary reports how much of it this model covers.
 |---|---|
 | `evaluate.py` | the driver: run directory, stages, LSF submission, summary |
 | `windows.py` | which windows are simulated, window files, checks that simulations match the test track |
+| `loading.py` | the model, its config, and data prepared with the model's normalization and binning (used by `simulate` and `cache_hidden.py`) |
 | `cache_hidden.py` | hidden states at the last position of every context window, for chosen layers, on several GPUs; resumable; also runs on its own |
-| `train_probes.py`, `apply_probes.py` | linear (and, for continuous labels, ridge) probes on cached hidden states; apply trained probes to another test set |
+| `cache_store.py` | the files of a hidden-state cache, and reading them (`load_cache` for notebooks) |
+| `train_probes.py` | linear probes on cached hidden states, trained on one cache and scored on one or more others |
+| `apply_probes.py` | already trained probes scored on another cache, e.g. the test set once a model is chosen on the validation set |
 | `realism.py` | feature distributions and the real-vs-simulated discriminator |
-| `lsf.py` | LSF helpers |
+| `lsf.py`, `utils.py` | LSF helpers; JSON and npz files written atomically |
 | `animals/` | one profile per animal: everything animal-specific (see `animals/__init__.py`) |
 | `animals/fly.py` | flies: MABe22 test2 split, the paper's 11 probe categories, 29 pose and velocity features, JAABA behaviors, video |
 | `animals/fly_jaaba.py`, `animals/fly_video.py` | JAABA and walking scoring of windows (as `notebooks/jaaba_sim.py`), sample video |
