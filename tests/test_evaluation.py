@@ -182,3 +182,13 @@ def test_train_and_apply_probes(tmp_path):
     applied = utils.read_json(str(tmp_path / 'applied' / 'layer_05' / 'results.json'))
     assert applied['classes']['easy']['test'] == trained['classes']['easy']['test']
     assert applied['groups']['selected']['mean_mcc'] == trained['groups']['selected']['mean_mcc']
+
+
+def test_run_directory_suffix_names_the_data():
+    from evaluation.evaluate import SETTINGS, data_suffix
+    defaults = dict(SETTINGS)
+    assert data_suffix(defaults, defaults) == ''
+    mabe22 = {**defaults, 'probe_train_data': 'val', 'probe_test_data': ['/data/test1_v3.npz']}
+    assert data_suffix(mabe22, defaults) == '_probes-val-to-test1_v3'
+    both = {**defaults, 'sim_data': 'val', 'probe_test_data': ['test', 'val']}
+    assert data_suffix(both, defaults) == '_sim-val_probes-train-to-test+val'

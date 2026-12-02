@@ -1,7 +1,7 @@
 """Evaluation profile of the flies (flyllm), with the settings of the paper (Eyjolfsdottir & Branson,
 arXiv 2607.19548). See evaluation/animals/__init__.py for what a profile provides.
 
-- Test data: the config's invalfile with the MABe22 split 'testtrain' replaced by 'test2' (or --test_data).
+- Test data (the 'test' split): the config's invalfile with the MABe22 split 'testtrain' replaced by 'test2'.
 - Probes: the 11 categories of the paper's probe table.
 - Features: the 29 pose features of flyllm.config.posenames and their velocities.
 - Behaviors: JAABA chase, wing extension and courtship (classifier set r5nowingtip) and a walking detector, scored
@@ -43,7 +43,7 @@ def test_data_path(config, settings):
     test = config['invalfile'].replace('testtrain', settings['test_split'])
     if settings['test_split'] not in test.rsplit('/', 1)[-1]:
         raise ValueError(f"Could not derive the {settings['test_split']} file from {config['invalfile']}; "
-                         f"pass --test_data")
+                         f"pass the file itself (--sim_data, --probe_test_data)")
     return test
 
 

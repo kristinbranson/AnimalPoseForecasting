@@ -9,6 +9,18 @@ Running the first command again resubmits only what has not finished (and is not
 also resumes after a failure or a walltime kill. Results go to OUT_ROOT/<config name>_<model name>/ (--out_root),
 the large hidden-state caches to CACHE_ROOT/<same name>/ (--cache_root).
 
+Which data each part uses, as a split name (train, val: the config's intrainfile and invalfile; test: the profile's
+test file) or a file path:
+    --sim_data            simulate, behaviors, realism, video (default test)
+    --probe_train_data    the probes' training data (default train)
+    --probe_test_data     the data the probes are scored on; several are scored separately (default test)
+A run with other data than the defaults gets its own directory, named after them; the hidden-state caches are shared
+(one per data file). --stages runs only some stages, e.g. the MABe22 protocol, probes trained on val and scored on
+test1 to choose a model:
+    python -m evaluation.evaluate CONFIG MODEL --probe_train_data val --probe_test_data TEST1_FILE \
+        --stages cache_train cache_test probes
+and once a model is chosen, its probes scored on test2 with evaluation/apply_probes.py.
+
 The animal-specific parts (how the test data is found and loaded, which features are compared, which behaviors are
 detected, the probe categories, the video) come from the animal's profile in evaluation/animals/ (--animal, default
 the config's 'animal' entry, or fly).
@@ -18,10 +30,10 @@ Stages, as LSF jobs with dependencies:
                   `stride` frames, each prompted with the model's context length of real frames, simulating every
                   agent present (evaluation/windows.py); one .npy per window in sim/. Skipped with --sim_dir, which
                   reuses existing windows.
-    cache_train   GPU. Hidden states of layer probe_layer at every frame of the training data
-    cache_test    (evaluation/cache_hidden.py: causal mask, the model's dataset_params), and of the test data.
+    cache_train   GPU. Hidden states of layer probe_layer at every frame of the probes' training data
+    cache_test    (evaluation/cache_hidden.py: causal mask, the model's dataset_params), and of their test data.
     probes        GPU. A linear probe per labeled category, trained on the training data's hidden states and scored
-                  on the test data's (evaluation/train_probes.py); MCC, F1, balanced accuracy, AP.
+                  on each test data's (evaluation/train_probes.py); MCC, F1, balanced accuracy, AP.
     behaviors     CPU. The profile's behavior detectors on every window, on the real and the simulated side.
                   Only for animals whose profile has behaviors.
     realism       GPU. Feature distributions (histograms; Wasserstein distance / support, and KL) and the accuracy of
@@ -69,6 +81,8 @@ DEFAULT_CACHE_ROOT = os.environ.get('APF_EVAL_CACHE_ROOT', "/nrs/branson/AnimalP
 
 # Settings of every animal; a profile's SETTINGS override and extend them
 SETTINGS = {
+    # data: a split name (train, val, test) or a file path
+    'sim_data': 'test', 'probe_train_data': 'train', 'probe_test_data': ['test'],
     # simulation (the paper's)
     'test_split': 'test', 'sim_len': 512, 'first_sim_frame': 512, 'stride': None, 'sim_seed': 0,
     # comparison frames: 'first' = the first frames_chunk_for_eval simulated frames of each window
@@ -81,6 +95,8 @@ SETTINGS = {
 }
 
 ALL_STAGES = ['simulate', 'cache_train', 'cache_test', 'probes', 'behaviors', 'realism', 'video', 'summary']
+SPLITS = ['train', 'val', 'test']
+DATA_SETTINGS = ['sim_data', 'probe_train_data', 'probe_test_data']
 DEPENDENCIES = {
     'simulate': [], 'cache_train': [], 'cache_test': [], 'probes': ['cache_train', 'cache_test'],
     'behaviors': ['simulate'], 'realism': ['simulate'], 'video': ['simulate'],
@@ -112,6 +128,29 @@ def run_name(config_path, model_path):
     return f"{config_name}_{model_name}"
 
 
+def data_name(spec):
+    """Short name of a data setting: the split name, or the file name without extension."""
+    return spec if spec in SPLITS else os.path.splitext(os.path.basename(spec))[0]
+
+
+def data_suffix(settings, defaults):
+    """Run directory suffix for data settings that differ from the defaults, e.g. '_probes-val-to-test1_v3'."""
+    suffix = ''
+    if settings['sim_data'] != defaults['sim_data']:
+        suffix += f"_sim-{data_name(settings['sim_data'])}"
+    if (settings['probe_train_data'], settings['probe_test_data']) != (defaults['probe_train_data'],
+                                                                       defaults['probe_test_data']):
+        suffix += (f"_probes-{data_name(settings['probe_train_data'])}-to-"
+                   + '+'.join(data_name(t) for t in settings['probe_test_data']))
+    return suffix
+
+
+def with_data_defaults(settings, profile):
+    """Settings with the data settings filled in from the defaults (runs started before they existed lack them)."""
+    defaults = {**SETTINGS, **profile.SETTINGS}
+    return {**{k: defaults[k] for k in DATA_SETTINGS}, **settings}
+
+
 def stages_of(profile):
     """The stages that apply to an animal: behaviors and video only if its profile has them."""
     skip = set()
@@ -128,12 +167,15 @@ class Run:
     def __init__(self, run_dir):
         self.dir = os.path.abspath(run_dir)
         self.info = read_json(os.path.join(self.dir, 'run.json'))
-        self.settings = self.info['settings']
+        self.profile = animals.get(self.info['animal'])
+        self.settings = with_data_defaults(self.info['settings'], self.profile)
         self.config_path, self.model_path = self.info['config_path'], self.info['model_path']
         self.cache_dir = self.info['cache_dir']
         self.sim_dir = self.info['sim_dir']
-        self.profile = animals.get(self.info['animal'])
-        self.stages = stages_of(self.profile)
+        self._config = None
+        self.applicable = stages_of(self.profile)
+        selected = self.info.get('stages') or ALL_STAGES
+        self.stages = [s for s in self.applicable if s in selected]
 
     def path(self, *parts):
         return os.path.join(self.dir, *parts)
@@ -153,12 +195,16 @@ class Run:
         return sum(os.path.exists(os.path.join(self.sim_dir, n)) for n in names), len(names)
 
     def is_done(self, stage):
-        if stage not in self.stages:
+        if stage not in self.applicable:
             return True
         if stage == 'simulate':
             # done when every window file exists, however many array elements wrote them
             progress = self.sim_progress()
             return self.info['external_sim'] or (progress is not None and progress[0] == progress[1])
+        if stage in ('cache_train', 'cache_test'):
+            # caches are shared by the runs of a model: done when every cache this run needs is complete
+            return all(cache_complete(cache_subdir(self, path), self.settings['probe_layer'])
+                       for path in self.cache_paths(stage))
         return os.path.exists(self.done_path(stage))
 
     def mark_done(self, stage, shard=None):
@@ -170,18 +216,28 @@ class Run:
 
     def config(self):
         """The config with the model's stored config and dataset_params overlaid."""
-        from evaluation import loading
-        loading.set_package(self.profile.PACKAGE)
-        return loading.load_config(self.config_path, self.model_path)
+        if self._config is None:
+            from evaluation import loading
+            loading.set_package(self.profile.PACKAGE)
+            self._config = loading.load_config(self.config_path, self.model_path)
+        return self._config
 
-    def data_paths(self, config=None):
-        """(training data file, test data file): --train_data / --test_data, or the config's intrainfile and the
-        profile's test file."""
+    def data_path(self, spec, config=None):
+        """The file of a data setting: train and val are the config's intrainfile and invalfile, test the profile's
+        test file; anything else is a file path."""
+        if spec not in SPLITS:
+            return spec
         if config is None:
             config = self.config()
-        train = self.info.get('train_data') or config['intrainfile']
-        test = self.info.get('test_data') or self.profile.test_data_path(config, self.settings)
-        return train, test
+        if spec == 'test':
+            return self.profile.test_data_path(config, self.settings)
+        return config['intrainfile' if spec == 'train' else 'invalfile']
+
+    def cache_paths(self, stage, config=None):
+        """The data files a cache stage caches: the probes' training data, or their test data."""
+        if stage == 'cache_train':
+            return [self.data_path(self.settings['probe_train_data'], config)]
+        return [self.data_path(t, config) for t in self.settings['probe_test_data']]
 
 
 # ---------------------------------------------------------------------------
@@ -189,9 +245,9 @@ class Run:
 # ---------------------------------------------------------------------------
 
 def load_test_track(run, config):
-    """The profile's test data (with 'track', the (n_agents, n_frames, d, n_keypoints) array the windows index)."""
-    _, test_path = run.data_paths(config)
-    return run.profile.load_test_track(config, test_path)
+    """The simulated data (sim_data), loaded by the profile (with 'track', the (n_agents, n_frames, d,
+    n_keypoints) array the windows index)."""
+    return run.profile.load_test_track(config, run.data_path(run.settings['sim_data'], config))
 
 
 def comparison_frames(run, sim_frame):
@@ -239,7 +295,7 @@ def stage_simulate(run, shard):
     s = run.settings
     n_shards = run.n_shards('simulate')
     config = run.config()
-    _, test_path = run.data_paths(config)
+    test_path = run.data_path(s['sim_data'], config)
     t0 = time.time()
     dataset, data = loading.load_dataset(config, test_path)
     contextl = dataset.context_length
@@ -294,29 +350,49 @@ def cache_autocast(run, config):
 
 
 def cache_subdir(run, path):
+    """The cache directory of a data file (cache_hidden.py names it after the file)."""
     return os.path.join(run.cache_dir, os.path.splitext(os.path.basename(path))[0])
 
 
-def stage_cache(run, which):
+def cache_complete(cache_dir, layer):
+    from evaluation.cache_store import missing_units, read_meta
+    if not os.path.exists(os.path.join(cache_dir, 'meta.json')):
+        return False
+    meta = read_meta(cache_dir)
+    return layer in meta['layers'] and not missing_units(cache_dir, meta)[0]
+
+
+def stage_cache(run, stage):
     from evaluation import cache_hidden
     config = run.config()
-    train_path, test_path = run.data_paths(config)
-    path = train_path if which == 'train' else test_path
     cache_hidden.main([run.config_path, run.model_path, run.cache_dir, '--layers', str(run.settings['probe_layer']),
-                       '--data', path, '--autocast', cache_autocast(run, config), '--unit_rows', '50000',
-                       '--package', run.profile.PACKAGE])
-    run.mark_done(f'cache_{which}')
+                       '--data', *run.cache_paths(stage, config), '--autocast', cache_autocast(run, config),
+                       '--unit_rows', '50000', '--package', run.profile.PACKAGE])
+
+
+def probe_results_paths(run):
+    """{test data name: results.json of the probes scored on it}, as train_probes.py lays them out."""
+    from evaluation.cache_store import layer_tag
+    tests = run.settings['probe_test_data']
+    layer = f"layer_{layer_tag(run.settings['probe_layer'])}"
+    if len(tests) == 1:
+        return {data_name(tests[0]): run.path('probes', layer, 'results.json')}
+    config = run.config()
+    return {data_name(t): run.path('probes', os.path.basename(cache_subdir(run, run.data_path(t, config))), layer,
+                                   'results.json') for t in tests}
 
 
 def stage_probes(run):
     from evaluation import train_probes
     s = run.settings
-    train_path, test_path = run.data_paths()
+    config = run.config()
     if s['probe_categories']:
         categories = ['--categories', *s['probe_categories']]
     else:  # every category of the profile's group set (train_probes.GROUP_SETS)
         categories = ['--group_set', getattr(run.profile, 'PROBE_GROUP_SET', 'fly')]
-    train_probes.main([cache_subdir(run, train_path), cache_subdir(run, test_path), run.path('probes'),
+    train_cache = cache_subdir(run, run.cache_paths('cache_train', config)[0])
+    test_caches = [cache_subdir(run, p) for p in run.cache_paths('cache_test', config)]
+    train_probes.main([train_cache, *test_caches, run.path('probes'),
                        '--layers', str(s['probe_layer']), *categories,
                        '--min_labeled', str(s['probe_min_labeled']), '--min_epochs', str(s['probe_min_epochs']),
                        '--max_epochs', str(s['probe_max_epochs']), '--lr', str(s['probe_lr']), '--overwrite'])
@@ -451,68 +527,82 @@ def behavior_summary(run):
     return out
 
 
-def stage_summary(run):
-    s = run.settings
-    results = {'config_path': run.config_path, 'model_path': run.model_path, 'sim_dir': run.sim_dir,
-               'animal': run.info['animal'], 'settings': s}
-    probe_file = run.path('probes', f"layer_{s['probe_layer']:02d}", 'results.json')
-    probes = read_json(probe_file)
-    group = 'selected' if s['probe_categories'] else None
-    results['probes'] = {
+def probe_summary(results_path, categories):
+    probes = read_json(results_path)
+    group = 'selected' if categories else None
+    return {
+        'train_cache': probes['train_cache'], 'test_cache': probes['test_cache'],
         'mean_mcc': probes['groups'][group]['mean_mcc'] if group else None, 'groups': probes['groups'],
         'skipped': probes['skipped'],
         'classes': {name: {**{k: r['test'][k] for k in ['mcc', 'f1', 'balanced_accuracy', 'average_precision']},
                            **{k: r[k] for k in ['n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg']}}
                     for name, r in probes['classes'].items() if r['test'] is not None and 'mcc' in r['test']}}
-    with np.load(run.path('realism', 'distributions.npz')) as z:
-        names = z['feature_names'].tolist()
-        datatypes = sorted({k.split('_')[0] for k in z.files if k != 'feature_names'})
-        results['feature_distributions'] = {
-            frame_type: {datatype: {
-                'mean_wasserstein_over_support': float(np.nanmean(z[f'{datatype}_{frame_type}_wasserstein'])),
-                'mean_kl': float(np.nanmean(z[f'{datatype}_{frame_type}_kl'])),
-                'wasserstein_over_support': dict(zip(names, z[f'{datatype}_{frame_type}_wasserstein'].tolist()))}
-                for datatype in datatypes} for frame_type in ['first', 'all']}
-    realism = read_json(run.path('realism', 'discrimination.json'))
-    results['discrimination'] = realism['discrimination']
+
+
+def stage_summary(run):
+    """results.json and results.md, with the parts of this run's stages (probes, behaviors, realism)."""
+    s = run.settings
+    k = s['frames_chunk_for_eval']
+    frame_labels = [('first', f'first {k}'), ('all', f"all {s['sim_len']}")]
+    results = {'config_path': run.config_path, 'model_path': run.model_path, 'animal': run.info['animal'],
+               'settings': s}
+    lines = [f"# {os.path.basename(run.dir)}", "", f"config `{run.config_path}`  ", f"model `{run.model_path}`"]
+    if 'probes' in run.stages:
+        results['probes'] = {name: probe_summary(path, s['probe_categories'])
+                             for name, path in probe_results_paths(run).items()}
+        for name, p in results['probes'].items():
+            lines += ["", f"## Probes (layer {s['probe_layer']}, trained on "
+                          f"{os.path.basename(p['train_cache'])}, scored on {os.path.basename(p['test_cache'])})", "",
+                      "| category | MCC | F1 | balanced acc. | AP | train pos / neg | test pos / neg |",
+                      "|---|---|---|---|---|---|---|"]
+            for cat in s['probe_categories'] or sorted(p['classes']):
+                r = p['classes'].get(cat)
+                if r is None:
+                    lines.append(f"| {cat} | skipped: {p['skipped'].get(cat, 'no test labels')} | | | | | |")
+                else:
+                    lines.append(f"| {cat} | {r['mcc']:.3f} | {r['f1']:.3f} | {r['balanced_accuracy']:.3f} | "
+                                 f"{r['average_precision']:.3f} | {r['n_train_pos']} / {r['n_train_neg']} | "
+                                 f"{r['n_test_pos']} / {r['n_test_neg']} |")
+            if p['mean_mcc'] is not None:
+                lines.append(f"| **mean** | **{p['mean_mcc']:.3f}** | | | | | |")
+    if 'behaviors' in run.stages or 'realism' in run.stages:
+        results['sim_dir'] = run.sim_dir
+        lines += ["", f"simulations `{run.sim_dir}`"]
     if 'behaviors' in run.stages:
         results['behaviors'] = behavior_summary(run)
-    write_json(run.path('results.json'), results)
-
-    k = s['frames_chunk_for_eval']
-    coverage = realism['coverage_of_shared_frames']
-    lines = [f"# {run_name(run.config_path, run.model_path)}", "",
-             f"config `{run.config_path}`  ", f"model `{run.model_path}`  ", f"simulations `{run.sim_dir}`", "",
-             f"Comparison frames: coverage of the shared frames {coverage}",
-             "", "## Probes (layer %d, test data)" % s['probe_layer'], "",
-             "| category | MCC | F1 | balanced acc. | AP | train pos / neg | test pos / neg |", "|---|---|---|---|---|---|---|"]
-    for name in s['probe_categories'] or sorted(results['probes']['classes']):
-        r = results['probes']['classes'].get(name)
-        if r is None:
-            lines.append(f"| {name} | skipped: {results['probes']['skipped'].get(name, 'no test labels')} | | | | | |")
-        else:
-            lines.append(f"| {name} | {r['mcc']:.3f} | {r['f1']:.3f} | {r['balanced_accuracy']:.3f} | "
-                         f"{r['average_precision']:.3f} | {r['n_train_pos']} / {r['n_train_neg']} | "
-                         f"{r['n_test_pos']} / {r['n_test_neg']} |")
-    if results['probes']['mean_mcc'] is not None:
-        lines.append(f"| **mean** | **{results['probes']['mean_mcc']:.3f}** | | | | | |")
-    if 'behaviors' in results:
-        lines += ["", "## Behavior fraction of time (real vs simulated)", "",
+        lines += ["", f"Comparison frames: coverage of the shared frames "
+                      f"{results['behaviors']['coverage_of_shared_frames']}",
+                  "", "## Behavior fraction of time (real vs simulated)", "",
                   "| frames | behavior | real | simulated | relative error (sim - real) / real |", "|---|---|---|---|---|"]
-        for frame_type, label in [('first', f'first {k}'), ('all', f"all {s['sim_len']}")]:
+        for frame_type, label in frame_labels:
             for b, r in results['behaviors']['by_frames'][frame_type].items():
                 lines.append(f"| {label} | {b} | {r['real_fraction']:.3f} | {r['sim_fraction']:.3f} | "
                              f"{r['relative_error']:+.3f} |")
-    lines += ["", f"## Feature distributions (mean over the {len(names)} features)", "",
-              "| frames | features | Wasserstein / support | KL |", "|---|---|---|---|"]
-    for frame_type, label in [('first', f'first {k}'), ('all', f"all {s['sim_len']}")]:
-        for datatype, r in results['feature_distributions'][frame_type].items():
-            lines.append(f"| {label} | {datatype} | {r['mean_wasserstein_over_support']:.4f} | {r['mean_kl']:.4f} |")
-    lines += ["", "## Real-vs-simulated discriminator accuracy", "",
-              "| frames | features | accuracy | real vs real |", "|---|---|---|---|"]
-    for key, r in results['discrimination'].items():
-        datatype, frame_type = key.rsplit('_', 1)
-        lines.append(f"| {frame_type} | {datatype} | {r['accuracy']:.3f} | {r['control_accuracy']:.3f} |")
+    if 'realism' in run.stages:
+        with np.load(run.path('realism', 'distributions.npz')) as z:
+            names = z['feature_names'].tolist()
+            datatypes = sorted({key.split('_')[0] for key in z.files if key != 'feature_names'})
+            results['feature_distributions'] = {
+                frame_type: {datatype: {
+                    'mean_wasserstein_over_support': float(np.nanmean(z[f'{datatype}_{frame_type}_wasserstein'])),
+                    'mean_kl': float(np.nanmean(z[f'{datatype}_{frame_type}_kl'])),
+                    'wasserstein_over_support': dict(zip(names, z[f'{datatype}_{frame_type}_wasserstein'].tolist()))}
+                    for datatype in datatypes} for frame_type in ['first', 'all']}
+        realism = read_json(run.path('realism', 'discrimination.json'))
+        results['discrimination'] = realism['discrimination']
+        lines += ["", f"## Feature distributions (mean over the {len(names)} features; coverage of the shared "
+                      f"frames {realism['coverage_of_shared_frames']})", "",
+                  "| frames | features | Wasserstein / support | KL |", "|---|---|---|---|"]
+        for frame_type, label in frame_labels:
+            for datatype, r in results['feature_distributions'][frame_type].items():
+                lines.append(f"| {label} | {datatype} | {r['mean_wasserstein_over_support']:.4f} | "
+                             f"{r['mean_kl']:.4f} |")
+        lines += ["", "## Real-vs-simulated discriminator accuracy", "",
+                  "| frames | features | accuracy | real vs real |", "|---|---|---|---|"]
+        for key, r in results['discrimination'].items():
+            datatype, frame_type = key.rsplit('_', 1)
+            lines.append(f"| {frame_type} | {datatype} | {r['accuracy']:.3f} | {r['control_accuracy']:.3f} |")
+    write_json(run.path('results.json'), results)
     with open(run.path('results.md'), 'w') as f:
         f.write('\n'.join(lines) + '\n')
     print('\n'.join(lines), flush=True)
@@ -527,7 +617,7 @@ def run_stage(name, run_dir, shard):
     if name == 'simulate':
         stage_simulate(run, shard or 1)
     elif name in ('cache_train', 'cache_test'):
-        stage_cache(run, name.split('_')[1])
+        stage_cache(run, name)
     else:
         {'probes': stage_probes, 'behaviors': stage_behaviors, 'realism': stage_realism, 'video': stage_video,
          'summary': stage_summary}[name](run)
@@ -585,10 +675,12 @@ def submit(run, dry_run):
             print(f"  {stage:<12} already {active[stage]}")
             pending.add(stage)
             continue
-        deps = [d for d in DEPENDENCIES[stage] if not run.is_done(d)]
+        # the summary covers the stages of this run; the other stages need theirs done, or run here
+        deps = [d for d in DEPENDENCIES[stage] if not run.is_done(d) and (stage != 'summary' or d in run.stages)]
         missing = [d for d in deps if d not in pending]
         if missing:
-            raise RuntimeError(f"{stage} depends on {missing}, which are neither done nor submitted")
+            raise SystemExit(f"{stage} needs {missing}, which are neither done nor submitted"
+                               + ('' if all(d in run.stages for d in missing) else "; add them to --stages"))
         cmd = bsub_command(run, stage, deps)
         if dry_run:
             print('  ' + shlex.join(cmd))
@@ -661,8 +753,17 @@ def main(argv=None):
     p.add_argument('--shared_frames', default=None,
                    help="mask of the agent-frames every compared model simulated (default: the profile's; '' for "
                         "none)")
-    p.add_argument('--train_data', default=None, help="probe training file (default: the config's intrainfile)")
-    p.add_argument('--test_data', default=None, help="test file (default: the profile's, from the config)")
+    p.add_argument('--sim_data', default=None,
+                   help="data to simulate (and to compare simulations with): train, val, test (the profile's test "
+                        "file) or a file path; default: the profile's setting (test)")
+    p.add_argument('--probe_train_data', default=None,
+                   help="data to train the probes on: train, val, test or a file path; default: the profile's setting "
+                        "(train)")
+    p.add_argument('--probe_test_data', nargs='+', default=None,
+                   help="data to score the probes on, each separately: train, val, test or file paths; default: the "
+                        "profile's setting (test)")
+    p.add_argument('--stages', nargs='+', default=None, choices=ALL_STAGES,
+                   help="run only these stages (default: all); the stages they need must be done or listed too")
     p.add_argument('--cache_autocast', choices=['match', 'off', 'tf32', 'bf16'], default='match',
                    help="precision of the hidden-state pass: match = bf16 if the model was trained with autocast")
     p.add_argument('--gpu_queue', default=None,
@@ -681,19 +782,33 @@ def main(argv=None):
             raise SystemExit(f"Not found: {path}")
     animal = args.animal or animals.animal_of(read_json(config_path))
     profile = animals.get(animal)
-    shared_frames = profile.DEFAULT_SHARED_FRAMES if args.shared_frames is None else args.shared_frames
+    defaults = {**SETTINGS, **profile.SETTINGS}
+    settings = dict(defaults)
+    for key in DATA_SETTINGS:
+        value = getattr(args, key)
+        if value is not None:
+            specs = value if isinstance(value, list) else [value]
+            for spec in specs:
+                if spec not in SPLITS and not os.path.exists(spec):
+                    raise SystemExit(f"--{key}: {spec} is neither a split ({SPLITS}) nor an existing file")
+            specs = [spec if spec in SPLITS else os.path.abspath(spec) for spec in specs]
+            settings[key] = specs if isinstance(value, list) else specs[0]
+    # the profile's shared frames are a mask of its test data
+    shared_frames = args.shared_frames
+    if shared_frames is None:
+        shared_frames = profile.DEFAULT_SHARED_FRAMES if settings['sim_data'] == 'test' else ''
     if shared_frames and not os.path.exists(shared_frames):
         raise SystemExit(f"Shared frames file not found: {shared_frames} (pass --shared_frames '' for none)")
     name = run_name(config_path, model_path)
-    run_dir = os.path.join(args.out_root, name)
+    run_dir = os.path.join(args.out_root, name + data_suffix(settings, defaults))
     info = {
         'config_path': config_path, 'model_path': model_path, 'animal': animal,
         'model_mtime': os.path.getmtime(model_path), 'model_size': os.path.getsize(model_path),
-        'settings': {**SETTINGS, **profile.SETTINGS}, 'cache_dir': os.path.join(args.cache_root, name),
+        'settings': settings, 'cache_dir': os.path.join(args.cache_root, name),
         'sim_dir': os.path.abspath(args.sim_dir) if args.sim_dir else os.path.join(run_dir, 'sim'),
         'external_sim': bool(args.sim_dir), 'shared_frames': os.path.abspath(shared_frames) if shared_frames else '',
-        'train_data': args.train_data, 'test_data': args.test_data,
         'cache_autocast': args.cache_autocast, 'max_windows': args.max_windows,
+        'stages': args.stages,
         'resources': parse_resources(args.res, args.gpu_queue, args.cpu_queue),
     }
     run_file = os.path.join(run_dir, 'run.json')
@@ -704,7 +819,8 @@ def main(argv=None):
         return
     if os.path.exists(run_file):
         old = read_json(run_file)
-        changed = [k for k in info if k != 'resources' and old.get(k) != info[k]]
+        old['settings'] = with_data_defaults(old['settings'], profile)
+        changed = [k for k in info if k not in ('resources', 'stages') and old.get(k) != info[k]]
         if changed and not args.force:
             raise SystemExit(f"{run_dir} was started with different {changed}; restore them, or pass --force to "
                              f"delete its results and start over")
@@ -716,7 +832,7 @@ def main(argv=None):
     print(f"Run {run.dir}")
     submit(run, args.dry_run)
     if not args.dry_run:
-        print(f"\nCheck progress with: python -m evaluation.evaluate {args.config_path} {args.model_path} --status")
+        print(f"\nCheck progress with the same command and --status")
 
 
 if __name__ == '__main__':

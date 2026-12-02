@@ -9,7 +9,8 @@ evaluation/evaluate.py runs the same stages for every animal; a profile supplies
     DEFAULT_SHARED_FRAMES default --shared_frames (a mask of the agent-frames every compared model simulated), or ''
     REFERENCE_SIM_DIR     a directory of a reference model's simulated windows to compare the window list with,
                           or None
-    test_data_path(config, settings) -> path of the test data file
+    test_data_path(config, settings) -> path of the test data file (the 'test' split; 'train' and 'val' are the
+                          config's intrainfile and invalfile)
     load_test_track(config, path) -> dict with at least 'track': the (n_agents, n_frames, d, n_keypoints) array
                           the simulated windows index into; passed back to features()
     features(test, windows, contextl) -> (feature names, real features, simulated features, sim_frame):

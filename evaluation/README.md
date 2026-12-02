@@ -15,6 +15,32 @@ login node via ssh. Useful options:
 - `--sim_dir DIR`: reuse existing simulated windows instead of simulating.
 - `--max_windows N`: a quick test on N windows.
 - `--res STAGE.KEY=VALUE`: LSF resources per stage.
+- `--stages STAGE ...`: run only some stages.
+
+## Which data
+
+Each part takes a split name or a file path. `train` and `val` are the config's `intrainfile` and `invalfile`,
+`test` is the profile's test file (flies: `test2`).
+
+| option | used by | default |
+|---|---|---|
+| `--sim_data` | simulate, behaviors, realism, video | `test` |
+| `--probe_train_data` | cache_train, probes | `train` |
+| `--probe_test_data` | cache_test, probes (each scored separately) | `test` |
+
+A run with other data than the defaults gets its own directory, named after them (e.g.
+`..._probes-val-to-test1_v3`). The hidden-state caches are shared by all runs of a model, one per data file. Two
+protocols for flies:
+
+    # the paper's model comparison: probes trained on usertrain, scored on test2 (the defaults)
+    python -m evaluation.evaluate CONFIG MODEL
+
+    # MABe22: probes trained on testtrain (val) and scored on test1 to choose a model ...
+    python -m evaluation.evaluate CONFIG MODEL --probe_train_data val --probe_test_data .../test1_v3.npz \
+        --stages cache_train cache_test probes
+    # ... then, for the chosen model only, test2's hidden states and its probes scored on them, without retraining
+    python -m evaluation.cache_hidden CONFIG MODEL CACHE_DIR --layers 5 --data .../test2_v3.npz --autocast bf16  # as the run's caches
+    python -m evaluation.apply_probes RUN_DIR/probes CACHE_DIR/test2_v3 OUT_DIR
 
 ## What it measures
 
