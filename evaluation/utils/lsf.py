@@ -7,6 +7,7 @@ TODO: Once we merge with adam2 this should be deleted and we import from there.
 Imports nothing heavy, so it can be imported before numpy and torch (limit_threads_to_lsf_slots must run before
 they are imported).
 """
+import argparse
 import copy
 import hashlib
 import os
@@ -16,7 +17,7 @@ import shutil
 import subprocess
 import sys
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 LOGIN_HOST = 'login2'  # where LSF commands are run via ssh when this machine has no LSF
 
@@ -61,6 +62,31 @@ def run_lsf_command(args, timeout=120):
         raise SystemExit(f"Could not ssh to {LOGIN_HOST} to run {args[0]}: {res.stderr.strip()}\n"
                          f"Run this script on a login node, where LSF is installed.")
     return res
+
+
+def leave_login_node(argv):
+    """Unless this already runs in an LSF job, or with --local: reruns evaluate.py with these arguments in a small
+    interactive LSF job, its output shown here, and exits with its exit code.
+
+    Nothing may run on the login nodes, and checking a run's stages loads its model's checkpoint (to read the config
+    the model was trained with). The job's command submits the stages itself (bsub works from compute nodes).
+    Called before numpy and torch are imported, so the login node only runs bsub.
+    """
+    p = argparse.ArgumentParser(add_help=False)
+    p.add_argument('--local', action='store_true')
+    p.add_argument('--submit_queue', default=None)
+    p.add_argument('-h', '--help', action='store_true')
+    args, _ = p.parse_known_args(argv)
+    if 'LSB_JOBID' in os.environ or args.local or args.help or argv[:1] == ['stage']:
+        return
+    inner = f"cd {shlex.quote(REPO_ROOT)} && {shlex.quote(sys.executable)} -u -m evaluation.scripts.evaluate " \
+            f"{shlex.join(argv)}"
+    cmd = ['bsub', '-I', '-J', 'ev_submit', '-n', '2', '-W', '2:00'] + \
+          (['-q', args.submit_queue] if args.submit_queue else []) + [inner]
+    if not shutil.which('bsub'):
+        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', LOGIN_HOST, shlex.join(cmd)]
+    print("Running this in an LSF job (nothing runs on the login node)...", flush=True)
+    sys.exit(subprocess.run(cmd, stdin=subprocess.DEVNULL).returncode)
 
 
 # ---------------------------------------------------------------------------

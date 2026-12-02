@@ -1,7 +1,8 @@
 """Evaluate a trained model on held-out test data: how well it simulates, and what its hidden states encode
 (evaluation/stages.py describes the stages and the data options).
 
-On the Janelia cluster, every unfinished stage as an LSF job (evaluation/utils/lsf.py), then exits:
+On the Janelia cluster, every unfinished stage as an LSF job (evaluation/utils/lsf.py), then exits. Started outside an
+LSF job (e.g. on a login node), the command itself runs in a small interactive LSF job, its output shown here:
     python -m evaluation.scripts.evaluate CONFIG MODEL
     python -m evaluation.scripts.evaluate CONFIG MODEL --status            # what is done, queued, running or failed
     python -m evaluation.scripts.evaluate CONFIG MODEL --dry_run           # prints the bsub commands only
@@ -25,11 +26,14 @@ import os
 import sys
 
 # Set up before numpy, torch and tqdm are imported: this repository on the path when the script is run by its file
-# name; in an LSF job, numpy's and torch's thread counts limited to the job's slots; and no progress bar per simulated
-# window (they read these settings when imported)
+# name; outside an LSF job (e.g. on a login node), the command rerun in an LSF job, so the login node imports and loads
+# nothing heavy; in an LSF job, numpy's and torch's thread counts limited to the job's slots; and no progress bar per
+# simulated window (they read these settings when imported)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from evaluation.utils import lsf  # noqa: E402
 
+if __name__ == '__main__':
+    lsf.leave_login_node(sys.argv[1:])
 lsf.limit_threads_to_lsf_slots()
 os.environ.setdefault('TQDM_DISABLE', '1')
 
@@ -84,6 +88,9 @@ def main(argv=None):
     p.add_argument('--local', action='store_true', help="run the stages on this machine instead of submitting them to "
                                                         "LSF")
     g = p.add_argument_group('LSF')
+    g.add_argument('--submit_queue', default=None,
+                   help="queue of the small interactive job in which this command runs when started outside LSF "
+                        "(it checks the run and submits the stages); default: LSF's default queue")
     g.add_argument('--dry_run', action='store_true', help="print the bsub commands only")
     g.add_argument('--gpu_queue', default=None,
                    help="queue for every GPU stage (simulate, cache_*, probes, realism), e.g. gpu_h200")
