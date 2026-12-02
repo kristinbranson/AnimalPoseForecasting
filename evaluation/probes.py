@@ -517,12 +517,6 @@ def save_test_scores(layer_dir, n_rows, test_labels, test_rows, test_probs):
 # Applying trained probes to another cache
 # ---------------------------------------------------------------------------
 
-def probe_layers(probe_dir):
-    """The layers with trained probes in a train_and_score output folder."""
-    return sorted(d[len('layer_'):] for d in os.listdir(probe_dir)
-                  if d.startswith('layer_') and os.path.exists(os.path.join(probe_dir, d, 'probes.pt')))
-
-
 def apply_probes(probe_dir, test_cache, out_dir, layers=None, save_scores=False, device='cuda', overwrite=False):
     """Scores probes that train_and_score already trained on test_cache, without retraining them.
 
@@ -535,7 +529,11 @@ def apply_probes(probe_dir, test_cache, out_dir, layers=None, save_scores=False,
     device = torch.device(device if torch.cuda.is_available() or device == 'cpu' else 'cpu')
     test_meta = read_meta(test_cache)
     check_complete(test_cache, test_meta)
-    layers = [layer_tag(l) for l in layers] if layers else probe_layers(probe_dir)
+    if layers:
+        layers = [layer_tag(l) for l in layers]
+    else:  # every layer with trained probes
+        layers = sorted(d[len('layer_'):] for d in os.listdir(probe_dir)
+                        if d.startswith('layer_') and os.path.exists(os.path.join(probe_dir, d, 'probes.pt')))
     test_labels_all = np.load(os.path.join(test_cache, 'labels.npy'))
     categories = test_meta['categories']
     os.makedirs(out_dir, exist_ok=True)

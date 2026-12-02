@@ -88,12 +88,6 @@ DEPENDENCIES = {
 # Run directory
 # ---------------------------------------------------------------------------
 
-def run_name(config_path, model_path):
-    config_name = os.path.splitext(os.path.basename(config_path))[0]
-    model_name = os.path.splitext(os.path.basename(model_path))[0]
-    return f"{config_name}_{model_name}"
-
-
 def data_name(spec):
     """Short name of a data setting: the split name, or the file name without extension."""
     return spec if spec in SPLITS else os.path.splitext(os.path.basename(spec))[0]
@@ -303,13 +297,6 @@ def stage_simulate(run, shard=1, n_shards=1):
 # Hidden states and probes
 # ---------------------------------------------------------------------------
 
-def cache_autocast(run, config):
-    mode = run.info.get('cache_autocast') or 'match'
-    if mode == 'match':  # the precision the model was trained with
-        return 'bf16' if config.get('use_autocast') else 'off'
-    return mode
-
-
 def cache_subdir(run, path):
     """The cache directory of a data file (cache_hidden.py names it after the file)."""
     return os.path.join(run.cache_dir, os.path.splitext(os.path.basename(path))[0])
@@ -317,8 +304,11 @@ def cache_subdir(run, path):
 
 def stage_cache(run, stage):
     config = run.config()
+    autocast = run.info.get('cache_autocast') or 'match'
+    if autocast == 'match':  # the precision the model was trained with
+        autocast = 'bf16' if config.get('use_autocast') else 'off'
     cache_hidden_states(run.config_path, run.model_path, run.cache_dir, str(run.settings['probe_layer']),
-                        run.cache_paths(stage, config), autocast=cache_autocast(run, config), unit_rows=50_000)
+                        run.cache_paths(stage, config), autocast=autocast, unit_rows=50_000)
 
 
 def probe_results_paths(run):
@@ -638,7 +628,7 @@ def create_run(config_path, model_path, out_root, cache_root, data=None, sim_dir
         shared_frames = PROFILE.DEFAULT_SHARED_FRAMES if settings['sim_data'] == 'test' else ''
     if shared_frames and not os.path.exists(shared_frames):
         raise SystemExit(f"Shared frames file not found: {shared_frames} (pass --shared_frames '' for none)")
-    name = run_name(config_path, model_path)
+    name = '_'.join(os.path.splitext(os.path.basename(path))[0] for path in [config_path, model_path])
     run_dir = os.path.join(out_root, name + data_suffix(settings, defaults))
     info = {
         'config_path': config_path, 'model_path': model_path,

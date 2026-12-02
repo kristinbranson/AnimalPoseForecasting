@@ -249,14 +249,6 @@ def run_all(ctx, n_gpus):
 # Computing a cache
 # ---------------------------------------------------------------------------
 
-def parse_layers(s, n_layers):
-    """Layer indices from '0,6,11' (negative counts from the end) or 'all'."""
-    layers = sorted({int(x) for x in s.split(',')}) if s != 'all' else list(range(n_layers))
-    layers = [l if l >= 0 else n_layers + l for l in layers]
-    assert all(0 <= l < n_layers for l in layers), f"Layers must be in [0, {n_layers})"
-    return sorted(set(layers))
-
-
 def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=None, *, batch_size=1024,
                         unit_rows=200_000, num_workers=4, n_gpus=None, autocast='off', augment_flip=None,
                         dataset_cache_dir=None, max_rows=None, overwrite=False, causal_mask=True):
@@ -270,7 +262,7 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
         n_gpus: default: all visible GPUs.
         autocast: 'off' (full float32), 'tf32' (TF32 matmuls) or 'bf16' (bfloat16 autocast); the stored values are
             float32 either way.
-        augment_flip: include mirrored copies of the flies (True/False), or None to follow the config.
+        augment_flip: include mirrored copies of the agents (True/False), or None to follow the config.
         dataset_cache_dir: cache the built datasets here (init_datasets' dataset cache).
         max_rows: only this many rows, evenly spaced, for testing.
         overwrite: discard an existing cache instead of resuming.
@@ -283,7 +275,10 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
     if augment_flip is not None:
         config['augment_flip'] = augment_flip
     augment_flip = bool(config.get('augment_flip', False))
-    layers = parse_layers(str(layers), config['nlayers'])
+    n_layers = config['nlayers']
+    layers = list(range(n_layers)) if str(layers) == 'all' else [int(x) for x in str(layers).split(',')]
+    layers = sorted({l if l >= 0 else n_layers + l for l in layers})  # negative counts from the end
+    assert all(0 <= l < n_layers for l in layers), f"Layers must be in [0, {n_layers})"
     data_paths = data_paths or [config['intrainfile'], config['invalfile']]
     n_gpus = torch.cuda.device_count() if n_gpus is None else n_gpus
     print(f"Layers {layers}, {n_gpus} GPUs, augment_flip={augment_flip}, causal_mask={causal_mask}, "
@@ -296,7 +291,7 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
         dataset, data = loading.load_dataset(config, data_path)
         agents, frames = window_rows(dataset)
         if max_rows is not None and max_rows < len(frames):
-            keep = np.unique(np.linspace(0, len(frames) - 1, max_rows).astype(int))  # spread over all flies
+            keep = np.unique(np.linspace(0, len(frames) - 1, max_rows).astype(int))  # spread over all agents
             agents, frames = agents[keep], frames[keep]
         # The behavior labels of every row are stored with the hidden states (labels.npy, one column per category,
         # named in meta.json), because only here is the data file loaded: probes.py then needs only the cache, not

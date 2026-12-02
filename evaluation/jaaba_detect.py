@@ -14,32 +14,26 @@ stretch is kept.
 from __future__ import annotations
 
 import multiprocessing
+import queue
 
 import numpy as np
 
 from evaluation.utils.simulation_windows import window_segment
 from jaaba_detect import jaaba_detect_from_track
 
-# Set before a parallel run and inherited by the forked workers
-_SCORING_CLASSIFIER = None
-_SCORING_PXPERMM = None
-_SCORING_FPS = None
-_WINDOW_TRACK = None
-_WINDOW_LIST = None
-_WINDOW_SCORE_CONTEXTL = None
-_WINDOW_SIMULATED = None
+def score_segment(gt_array: np.ndarray, window: dict, score_contextl: int, classifier, simulated: bool,
+                  pxpermm: float, fps: float) -> dict:
+    """Scores one window's segment; returns the per-tracklet results of jaaba_detect_from_track."""
+    tracklets = np.load(window['path']) if simulated else None
+    segment = window_segment(gt_array, window, score_contextl, tracklets)
+    result = jaaba_detect_from_track(segment, classifier, pxpermm=pxpermm, fps=fps, first_frame=1, verbose=False)
+    return {k: result[k] for k in ['agents', 'tStart', 'scores', 'postprocessed']}
 
 
-def _score_one_window(index: int) -> tuple:
-    """Score one cached window in a worker process; returns per-tracklet results."""
-    window = _WINDOW_LIST[index]
-    tracklets = np.load(window['path']) if _WINDOW_SIMULATED else None
-    segment = window_segment(_WINDOW_TRACK, window, _WINDOW_SCORE_CONTEXTL, tracklets)
-    result = jaaba_detect_from_track(segment, _SCORING_CLASSIFIER,
-                                     pxpermm=_SCORING_PXPERMM, fps=_SCORING_FPS,
-                                     first_frame=1, verbose=False)
-    return index, {'agents': result['agents'], 'tStart': result['tStart'],
-                   'scores': result['scores'], 'postprocessed': result['postprocessed']}
+def _score_worker(indices: list[int], windows: list[dict], out_queue, **kwargs) -> None:
+    """Scores the windows `indices` in a forked process, putting (index, result) on out_queue."""
+    for index in indices:
+        out_queue.put((index, score_segment(window=windows[index], **kwargs)))
 
 
 def score_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int,
@@ -79,9 +73,6 @@ def score_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int
         dict with (n_agents, n_frames) arrays 'scores' (NaN where not scored),
         'behavior' (1.0 where the behavior is on, else 0.0) and 'scored' (bool).
     """
-    global _WINDOW_TRACK, _WINDOW_LIST, _WINDOW_SCORE_CONTEXTL, _WINDOW_SIMULATED
-    global _SCORING_CLASSIFIER, _SCORING_PXPERMM, _SCORING_FPS
-
     n_agents, n_frames = gt_array.shape[:2]
     scores = np.full((n_agents, n_frames), np.nan, dtype=np.float32)
     behavior = np.zeros((n_agents, n_frames), dtype=np.float32)
@@ -104,25 +95,31 @@ def score_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int
             behavior[agent, frames] = tracklet_behavior[keep]
             scored[agent, frames] = True
 
-    _SCORING_CLASSIFIER = classifier
-    _SCORING_PXPERMM = pxpermm
-    _SCORING_FPS = fps
+    kwargs = dict(gt_array=gt_array, score_contextl=score_contextl, classifier=classifier, simulated=simulated,
+                  pxpermm=pxpermm, fps=fps)
+    n_workers = min(n_workers, len(windows))
     if n_workers <= 1:
         for index, window in enumerate(windows):
-            tracklets = np.load(window['path']) if simulated else None
-            segment = window_segment(gt_array, window, score_contextl, tracklets)
-            place(index, jaaba_detect_from_track(segment, classifier, pxpermm=pxpermm,
-                                                 fps=fps, first_frame=1, verbose=False))
+            place(index, score_segment(window=window, **kwargs))
     else:
-        _WINDOW_TRACK = gt_array
-        _WINDOW_LIST = windows
-        _WINDOW_SCORE_CONTEXTL = score_contextl
-        _WINDOW_SIMULATED = simulated
+        # Forked processes get the track and the classifier as arguments without copying them (unlike a Pool's tasks,
+        # which are pickled); each scores every n_workers-th window
         context = multiprocessing.get_context('fork')
-        with context.Pool(min(n_workers, len(windows))) as pool:
-            for index, result in pool.imap_unordered(_score_one_window,
-                                                     range(len(windows)), chunksize=4):
-                place(index, result)
-        _WINDOW_TRACK = _WINDOW_LIST = None
+        results = context.Queue()
+        procs = [context.Process(target=_score_worker, args=(list(range(w, len(windows), n_workers)), windows, results),
+                                 kwargs=kwargs) for w in range(n_workers)]
+        for p in procs:
+            p.start()
+        for _ in range(len(windows)):
+            while True:
+                try:
+                    place(*results.get(timeout=30))
+                    break
+                except queue.Empty:
+                    failed = [p.pid for p in procs if p.exitcode not in (None, 0)]
+                    if failed:
+                        raise RuntimeError(f"JAABA scoring workers {failed} failed")
+        for p in procs:
+            p.join()
 
     return {'scores': scores, 'behavior': behavior, 'scored': scored}
