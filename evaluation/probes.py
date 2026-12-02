@@ -1,9 +1,9 @@
-"""Train linear probes on cached hidden states and score them on a test cache.
+"""Linear probes on cached hidden states: trained on one cache and scored on others (train_and_score), and probes
+already trained scored on another cache (apply_probes). Run them with evaluation/scripts/train_probes.py and
+evaluation/scripts/apply_probes.py.
 
-    python -m evaluation.train_probes TRAIN_CACHE TEST_CACHE [TEST_CACHE ...] OUT_DIR [--layers 4 9] [--groups fly_type manual]
-
-TRAIN_CACHE and TEST_CACHE are data directories written by evaluation/cache_hidden.py (e.g. CACHE_DIR/testtrain and
-CACHE_DIR/test1), which hold the hidden states and the behavior labels of each row.
+The caches are data directories written by evaluation/cache_hidden.py (e.g. CACHE_DIR/testtrain and CACHE_DIR/test1),
+which hold the hidden states and the behavior labels of each row.
 
 Reproduces the probes of experiments/alldata_evaluation.py (eval branch, apf.ml.train_binary_classifier with
 min_epochs=5, max_epochs=100): per behavior class, a linear classifier with a sigmoid, trained with BCE and Adam
@@ -12,15 +12,15 @@ min_epochs=5, max_epochs=100): per behavior class, a linear classifier with a si
     each epoch: shuffle both sides and step through n_min of each, half a batch of each per step
     epochs: max_epochs, or for 2*n_min > 100000: 25000 // (n_min // half batch), clipped to [min_epochs, max_epochs]
 Test scores: F1, balanced accuracy and MCC at threshold 0.5 (plus average precision); group scores average them over
-the classes of each group in the --group_set (GROUP_SETS, e.g. ACTION_GROUPS for the flies), or of --categories (one
-group named 'selected').
+the classes of each group of a group map ({group: classes}, e.g. ACTION_GROUPS for the flies, or one group named
+'selected' of chosen categories).
 
 To be fast, all classes are trained together: each step gathers every active class's batch, and the gradients and
 Adam updates are computed per class (independent probes, each with its own Adam step count, as if trained
 separately). The training features are kept on the GPU if they fit, otherwise in CPU memory, with a background
 thread gathering the next steps' rows while the GPU computes.
 
-Output in OUT_DIR/:
+train_and_score's output in OUT_DIR/:
     class_counts.json/.csv  per requested class: positive and negative rows in train and test, whether it was
                    trained, and why not (e.g. too few training labels)
 and in OUT_DIR/layer_XX/:
@@ -29,24 +29,14 @@ and in OUT_DIR/layer_XX/:
                    schedule, MCC; per group: mean F1, balanced accuracy, AP and MCC, and the classes they average
     results.csv    the per-class table
     losses.json    per class, the mean training loss of each epoch
-    test_scores.npy  optional (--save_scores): (n_test_rows, n_classes) float16 probabilities, NaN where unlabeled
-With several test caches (TRAIN_CACHE TEST_CACHE1 TEST_CACHE2 ... OUT_DIR), the probes are trained once and each test
-cache is scored separately, into OUT_DIR/<test cache directory name>/ (class_counts.* and layer_XX/ as above).
+    test_scores.npy  optional (save_scores): (n_test_rows, n_classes) float16 probabilities, NaN where unlabeled
+With several test caches, the probes are trained once and each test cache is scored separately, into
+OUT_DIR/<test cache directory name>/ (class_counts.* and layer_XX/ as above). apply_probes writes the same files
+(without probes.pt and losses.json), with the training-side entries copied from the probes' results.json.
 """
-import os
-import sys
-
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
-
-from evaluation.lsf import limit_threads_to_lsf_slots  # noqa: E402
-
-limit_threads_to_lsf_slots()  # before numpy and torch are imported
-
-import argparse
 import csv
 import math
+import os
 import queue
 import threading
 import time
@@ -55,9 +45,9 @@ import numpy as np
 import torch
 from sklearn.metrics import average_precision_score
 
-from evaluation.cache_store import (cache_layers, check_complete, iter_blocks, layer_array, layer_tag, read_meta,
-                                    read_rows)
-from evaluation.utils import write_json
+from evaluation.cache_hidden import (cache_layers, check_complete, iter_blocks, layer_array, layer_tag, read_meta,
+                                     read_rows)
+from evaluation.utils import read_json, write_json
 
 ACTION_GROUPS = {
     'fly_type': [
@@ -84,12 +74,6 @@ ACTION_GROUPS = {
         'perframe_aggression', 'perframe_chase', 'perframe_courtship', 'perframe_highfence2', 'perframe_wingext',
         'perframe_wingflick',
     ],
-}
-
-
-# The probe groups of each animal; an animal profile names its set with PROBE_GROUP_SET
-GROUP_SETS = {
-    'fly': ACTION_GROUPS,
 }
 
 
@@ -360,13 +344,13 @@ def save_results_csv(path, per_class, group_map):
 
 
 # ---------------------------------------------------------------------------
-# Main
+# Training and scoring
 # ---------------------------------------------------------------------------
 
-def class_table(args, categories, train_labels, test_labels):
+def class_table(group_map, min_labeled, categories, train_labels, test_labels):
     """Classes to train, and the counts of every requested class with why a class was skipped."""
     classes, counts = [], {}
-    for group, names in args.group_map.items():
+    for group, names in group_map.items():
         for name in names:
             if name in counts:
                 continue
@@ -379,16 +363,17 @@ def class_table(args, categories, train_labels, test_labels):
             entry.update(n_train_pos=int((train_labels[:, c] == 1).sum()), n_train_neg=int((train_labels[:, c] == 0).sum()),
                          n_test_pos=int((test_labels[:, c] == 1).sum()), n_test_neg=int((test_labels[:, c] == 0).sum()))
             low = min(entry['n_train_pos'], entry['n_train_neg'])
-            if low <= args.min_labeled or low == 0:
+            if low <= min_labeled or low == 0:
                 entry.update(trained=False, skip_reason=f"too few training labels ({entry['n_train_pos']} positive, "
-                                                        f"{entry['n_train_neg']} negative; --min_labeled {args.min_labeled})")
+                                                        f"{entry['n_train_neg']} negative; min_labeled {min_labeled})")
                 continue
             entry.update(trained=True, skip_reason=None)
             classes.append(name)
     return classes, counts
 
 
-def save_class_table(args, counts, out_dir, test_cache):
+def save_class_table(counts, out_dir, train_cache, test_cache, extra=None):
+    """class_counts.json and .csv: per class, the training and test counts and whether it was trained."""
     os.makedirs(out_dir, exist_ok=True)
     print(f"{'class':45s} {'group':16s} {'train pos':>10s} {'train neg':>10s} {'test pos':>10s} {'test neg':>10s}  trained")
     for name, e in counts.items():
@@ -396,8 +381,8 @@ def save_class_table(args, counts, out_dir, test_cache):
               f"{e.get('n_test_pos', '-'):>10} {e.get('n_test_neg', '-'):>10}  "
               f"{'yes' if e['trained'] else 'NO: ' + e['skip_reason']}")
     write_json(os.path.join(out_dir, 'class_counts.json'),
-               {'train_cache': os.path.abspath(args.train_cache), 'test_cache': os.path.abspath(test_cache),
-                'min_labeled': args.min_labeled, 'classes': counts})
+               {'train_cache': os.path.abspath(train_cache), 'test_cache': os.path.abspath(test_cache),
+                **(extra or {}), 'classes': counts})
     with open(os.path.join(out_dir, 'class_counts.csv'), 'w', newline='') as f:
         w = csv.writer(f)
         w.writerow(['class', 'group', 'n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg', 'trained',
@@ -407,84 +392,65 @@ def save_class_table(args, counts, out_dir, test_cache):
                         ['n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg', 'trained', 'skip_reason']])
 
 
-def test_name(cache_dir):
-    return os.path.basename(os.path.normpath(cache_dir))
+def check_same_model(meta_a, meta_b, what):
+    for key in ['model_path', 'autocast', 'contextl', 'categories']:
+        if meta_a.get(key) != meta_b.get(key):
+            raise ValueError(f"{what} differ in {key}: {meta_a.get(key)} vs {meta_b.get(key)}")
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('train_cache')
-    p.add_argument('test_caches', nargs='+', metavar='test_cache',
-                   help="one or more test caches; the probes are trained once and scored on each separately")
-    p.add_argument('out_dir', help="with one test cache, results go in OUT_DIR/layer_XX; with several, in "
-                                   "OUT_DIR/<test cache name>/layer_XX")
-    p.add_argument('--layers', nargs='+', default=None,
-                   help="layer names, e.g. 4 9 or a derived layer such as 4.5 (default: every layer in all caches)")
-    p.add_argument('--group_set', default='fly', choices=list(GROUP_SETS),
-                   help="the animal's probe groups (GROUP_SETS), which --groups names")
-    p.add_argument('--groups', nargs='+', default=None, help="groups of the --group_set (default: all of them)")
-    p.add_argument('--categories', nargs='+', default=None,
-                   help="train these categories instead of --groups, reported as one group named 'selected'")
-    p.add_argument('--lr', type=float, default=1e-4)
-    p.add_argument('--min_epochs', type=int, default=5)
-    p.add_argument('--max_epochs', type=int, default=100)
-    p.add_argument('--min_labeled', type=int, default=50,
-                   help="train a class only with more than this many positive and negative training rows")
-    p.add_argument('--features_on', choices=['auto', 'gpu', 'cpu'], default='auto',
-                   help="where to keep the training features: the GPU if they fit (auto), or CPU memory")
-    p.add_argument('--save_scores', action='store_true',
-                   help="also save the test probabilities (test_scores.npy), per row of the test cache")
-    p.add_argument('--seed', type=int, default=0)
-    p.add_argument('--device', default='cuda')
-    p.add_argument('--overwrite', action='store_true')
-    args = p.parse_args(argv)
-    group_set = GROUP_SETS[args.group_set]
-    args.groups = args.groups or list(group_set)
-    unknown = [g for g in args.groups if g not in group_set]
-    if unknown:
-        p.error(f"--groups {unknown} are not in --group_set {args.group_set}: {list(group_set)}")
-    args.group_map = ({'selected': list(args.categories)} if args.categories
-                      else {group: group_set[group] for group in args.groups})
-    names = [test_name(t) for t in args.test_caches]
+def train_and_score(train_cache, test_caches, out_dir, group_map, layers=None, lr=1e-4, min_epochs=5,
+                    max_epochs=100, min_labeled=50, features_on='auto', save_scores=False, seed=0, device='cuda',
+                    overwrite=False):
+    """Trains a probe per class of group_map on train_cache and scores them on each of test_caches (see the module
+    docstring for the output in out_dir).
+
+    Args:
+        group_map: {group: class names}; the classes are trained, and their test scores averaged per group.
+        layers: layer names, e.g. ['4', '9'] or a derived layer such as '4.5' (default: every layer in all caches).
+        min_labeled: train a class only with more than this many positive and negative training rows.
+        features_on: where to keep the training features: the GPU if they fit ('auto'), 'gpu' or 'cpu'.
+        save_scores: also save the test probabilities (test_scores.npy), per row of each test cache.
+    """
+    settings = dict(train_cache=train_cache, test_caches=list(test_caches), out_dir=out_dir, group_map=group_map,
+                    layers=layers, lr=lr, min_epochs=min_epochs, max_epochs=max_epochs, min_labeled=min_labeled,
+                    features_on=features_on, save_scores=save_scores, seed=seed, device=str(device))
+    names = [os.path.basename(os.path.normpath(t)) for t in test_caches]
     if len(set(names)) != len(names):
-        p.error(f"the test caches' directory names must differ: {names}")
-    single = len(args.test_caches) == 1
-    tests = [{'cache': t, 'name': n, 'out_root': args.out_dir if single else os.path.join(args.out_dir, n)}
-             for t, n in zip(args.test_caches, names)]
+        raise ValueError(f"the test caches' directory names must differ: {names}")
+    single = len(test_caches) == 1
+    tests = [{'cache': t, 'name': n, 'out_root': out_dir if single else os.path.join(out_dir, n)}
+             for t, n in zip(test_caches, names)]
 
-    device = torch.device(args.device)
-    train_meta = read_meta(args.train_cache)
-    check_complete(args.train_cache, train_meta)
-    print(f"train: {args.train_cache} ({train_meta['n_rows']} rows, augment_flip={train_meta.get('augment_flip')})")
+    device = torch.device(device)
+    train_meta = read_meta(train_cache)
+    check_complete(train_cache, train_meta)
+    print(f"train: {train_cache} ({train_meta['n_rows']} rows, augment_flip={train_meta.get('augment_flip')})")
     for t in tests:
         t['meta'] = read_meta(t['cache'])
         check_complete(t['cache'], t['meta'])
-        for key in ['model_path', 'autocast', 'contextl', 'categories']:
-            if train_meta.get(key) != t['meta'].get(key):
-                raise ValueError(f"Train and test cache {t['cache']} differ in {key}: {train_meta.get(key)} vs "
-                                 f"{t['meta'].get(key)}")
+        check_same_model(train_meta, t['meta'], f"Train and test cache {t['cache']}")
         print(f"test:  {t['cache']} ({t['meta']['n_rows']} rows, augment_flip={t['meta'].get('augment_flip')})")
 
     available = [l for l in cache_layers(train_meta) if all(l in cache_layers(t['meta']) for t in tests)]
-    layers = [str(l) for l in args.layers] if args.layers else available
+    layers = [str(l) for l in layers] if layers else available
     missing = [l for l in layers if l not in available]
     if missing:
         raise ValueError(f"Layers {missing} are not in all caches (available: {available})")
     categories = train_meta['categories']
-    train_labels = np.load(os.path.join(args.train_cache, 'labels.npy'))
+    train_labels = np.load(os.path.join(train_cache, 'labels.npy'))
 
     # the classes trained depend on the training labels only; the counts are per test cache
     for t in tests:
         t_labels = np.load(os.path.join(t['cache'], 'labels.npy'))
-        classes, counts = class_table(args, categories, train_labels, t_labels)
+        classes, counts = class_table(group_map, min_labeled, categories, train_labels, t_labels)
         print(f"test cache {t['name']}:")
-        save_class_table(args, counts, t['out_root'], t['cache'])
+        save_class_table(counts, t['out_root'], train_cache, t['cache'], {'min_labeled': min_labeled})
         t['counts'] = counts
         t['all_labels'] = t_labels
     skipped = {n: e['skip_reason'] for n, e in tests[0]['counts'].items() if not e['trained']}
     cols = [categories.index(name) for name in classes]
     if not classes:
-        raise RuntimeError(f"No class has more than --min_labeled {args.min_labeled} positive and negative training rows "
+        raise RuntimeError(f"No class has more than min_labeled={min_labeled} positive and negative training rows "
                            f"(see {os.path.join(tests[0]['out_root'], 'class_counts.csv')})")
     train_labels = train_labels[:, cols]
     for t in tests:
@@ -495,7 +461,7 @@ def main(argv=None):
     train_rows = np.flatnonzero((train_labels >= 0).any(1))
     class_rows = [(np.flatnonzero(train_labels[train_rows, k] == 1), np.flatnonzero(train_labels[train_rows, k] == 0))
                   for k in range(len(classes))]
-    scheds = [schedule(len(pos), len(neg), args.min_epochs, args.max_epochs) for pos, neg in class_rows]
+    scheds = [schedule(len(pos), len(neg), min_epochs, max_epochs) for pos, neg in class_rows]
     test_counts = ', '.join(f"{t['name']} {len(t['rows'])}" for t in tests)
     print(f"{len(classes)} classes, layers {layers}; {len(train_rows)} training rows, test rows {test_counts}; "
           f"at most {max([s['n_steps'] for s in scheds], default=0)} steps", flush=True)
@@ -504,15 +470,15 @@ def main(argv=None):
 
     for layer in layers:
         out_dirs = [os.path.join(t['out_root'], f'layer_{layer_tag(layer)}') for t in tests]
-        if all(os.path.exists(os.path.join(d, 'results.json')) for d in out_dirs) and not args.overwrite:
-            print(f"layer {layer}: {', '.join(out_dirs)} already have results, skipping (--overwrite to redo)")
+        if all(os.path.exists(os.path.join(d, 'results.json')) for d in out_dirs) and not overwrite:
+            print(f"layer {layer}: {', '.join(out_dirs)} already have results, skipping (overwrite to redo)")
             continue
         t0 = time.time()
         print(f"layer {layer}: loading training features", flush=True)
-        array = layer_array(args.train_cache, layer)
+        array = layer_array(train_cache, layer)
         gb = len(train_rows) * array.shape[1] * 4 / 1e9
-        on_gpu = args.features_on == 'gpu'
-        if args.features_on == 'auto' and device.type == 'cuda':
+        on_gpu = features_on == 'gpu'
+        if features_on == 'auto' and device.type == 'cuda':
             free, _ = torch.cuda.mem_get_info(device)
             on_gpu = gb * 1e9 < free - 8e9
         print(f"layer {layer}: {gb:.1f} GB of training features, on the {'GPU' if on_gpu else 'CPU'}", flush=True)
@@ -522,7 +488,7 @@ def main(argv=None):
         t1 = time.time()
 
         print(f"layer {layer}: training {len(classes)} probes", flush=True)
-        W, b, losses = train_probes(X, class_rows, scheds, args.lr, device, args.seed)
+        W, b, losses = train_probes(X, class_rows, scheds, lr, device, seed)
         t2 = time.time()
 
         block = 1 << 18
@@ -531,9 +497,9 @@ def main(argv=None):
         train_metrics = [class_metrics(train_labels[train_rows[np.concatenate(class_rows[k])], k],
                                        train_probs[np.concatenate(class_rows[k]), k]) for k in range(len(classes))]
 
-        for t, out_dir in zip(tests, out_dirs):
+        for t, layer_dir in zip(tests, out_dirs):
             ts = time.time()
-            os.makedirs(out_dir, exist_ok=True)
+            os.makedirs(layer_dir, exist_ok=True)
             counts, test_labels, test_rows, test_meta = t['counts'], t['labels'], t['rows'], t['meta']
             print(f"layer {layer}, test cache {t['name']}:", flush=True)
             per_class = {}
@@ -551,26 +517,114 @@ def main(argv=None):
                 print(f"  {name:45s} test F1 {r.get('f1', float('nan')):.3f}  BA {r.get('balanced_accuracy', float('nan')):.3f}"
                       f"  (train F1 {train['f1']:.3f})")
 
-            groups = group_scores(args.group_map, per_class)
-
-            settings = dict(vars(args))
+            groups = group_scores(group_map, per_class)
             torch.save({'W': W.cpu(), 'b': b.cpu(), 'classes': classes, 'layer': layer, 'schedules': scheds,
                         'settings': settings, 'train_meta': train_meta, 'test_meta': test_meta},
-                       os.path.join(out_dir, 'probes.pt'))
-            write_json(os.path.join(out_dir, 'losses.json'), dict(zip(classes, losses)), indent=None)
-            if args.save_scores:
-                full = np.full((test_meta['n_rows'], len(classes)), np.nan, np.float16)
-                full[test_rows] = np.where(test_labels[test_rows] >= 0, test_probs, np.nan)
-                np.save(os.path.join(out_dir, 'test_scores.npy'), full)
-            save_results_csv(os.path.join(out_dir, 'results.csv'), per_class, args.group_map)
-            write_json(os.path.join(out_dir, 'results.json'),
+                       os.path.join(layer_dir, 'probes.pt'))
+            write_json(os.path.join(layer_dir, 'losses.json'), dict(zip(classes, losses)), indent=None)
+            if save_scores:
+                save_test_scores(layer_dir, test_meta['n_rows'], test_labels, test_rows, test_probs)
+            save_results_csv(os.path.join(layer_dir, 'results.csv'), per_class, group_map)
+            write_json(os.path.join(layer_dir, 'results.json'),
                        {'layer': layer, 'groups': groups, 'classes': per_class, 'skipped': skipped,
-                        'settings': settings, 'train_cache': os.path.abspath(args.train_cache),
+                        'settings': settings, 'train_cache': os.path.abspath(train_cache),
                         'test_cache': os.path.abspath(t['cache']),
                         'times_s': {'load': t1 - t0, 'train': t2 - t1, 'score': score_s}})
-            print(f"layer {layer}: load {t1 - t0:.0f}s, train {t2 - t1:.0f}s, score {score_s:.0f}s -> {out_dir}",
+            print(f"layer {layer}: load {t1 - t0:.0f}s, train {t2 - t1:.0f}s, score {score_s:.0f}s -> {layer_dir}",
                   flush=True)
 
 
-if __name__ == '__main__':
-    main()
+def save_test_scores(layer_dir, n_rows, test_labels, test_rows, test_probs):
+    """test_scores.npy: (n_rows, n_classes) float16 probabilities per row of the test cache, NaN where unlabeled."""
+    full = np.full((n_rows, test_labels.shape[1]), np.nan, np.float16)
+    full[test_rows] = np.where(test_labels[test_rows] >= 0, test_probs, np.nan)
+    np.save(os.path.join(layer_dir, 'test_scores.npy'), full)
+
+
+# ---------------------------------------------------------------------------
+# Applying trained probes to another cache
+# ---------------------------------------------------------------------------
+
+def probe_layers(probe_dir):
+    """The layers with trained probes in a train_and_score output folder."""
+    return sorted(d[len('layer_'):] for d in os.listdir(probe_dir)
+                  if d.startswith('layer_') and os.path.exists(os.path.join(probe_dir, d, 'probes.pt')))
+
+
+def apply_probes(probe_dir, test_cache, out_dir, layers=None, save_scores=False, device='cuda', overwrite=False):
+    """Scores probes that train_and_score already trained on test_cache, without retraining them.
+
+    probe_dir is a train_and_score output folder holding layer_XX/ (probes.pt, results.json): its out_dir with one
+    test cache, or out_dir/<test name> with several (the probes are the same in each). test_cache is a cache of the
+    same model. Writes out_dir/class_counts.json/.csv and out_dir/layer_XX/results.json and results.csv in
+    train_and_score's format, with the same metrics; the training-side entries (train metrics, schedules, training
+    counts) are copied from probe_dir's results.json, and results.json also records 'probe_dir'.
+    """
+    device = torch.device(device if torch.cuda.is_available() or device == 'cpu' else 'cpu')
+    test_meta = read_meta(test_cache)
+    check_complete(test_cache, test_meta)
+    layers = [layer_tag(l) for l in layers] if layers else probe_layers(probe_dir)
+    test_labels_all = np.load(os.path.join(test_cache, 'labels.npy'))
+    categories = test_meta['categories']
+    os.makedirs(out_dir, exist_ok=True)
+
+    for tag in layers:
+        src = os.path.join(probe_dir, f'layer_{tag}')
+        layer_dir = os.path.join(out_dir, f'layer_{tag}')
+        if os.path.exists(os.path.join(layer_dir, 'results.json')) and not overwrite:
+            print(f"layer {tag}: {layer_dir} already has results, skipping (overwrite to redo)")
+            continue
+        os.makedirs(layer_dir, exist_ok=True)
+        t0 = time.time()
+        saved = torch.load(os.path.join(src, 'probes.pt'), map_location='cpu', weights_only=False)
+        trained = read_json(os.path.join(src, 'results.json'))
+        train_meta, settings, layer = saved['train_meta'], saved['settings'], saved['layer']
+        check_same_model(train_meta, test_meta, f"The probes' training cache and {test_cache}")
+        classes = list(saved['classes'])
+        if 'group_map' in settings:
+            group_map = settings['group_map']
+        else:  # probes saved before the groups were stored: take them from their results
+            group_map = {g: d['classes'] + d['missing'] for g, d in trained['groups'].items()}
+        array = layer_array(test_cache, layer)
+        per_class = {}
+
+        if classes:
+            cols = [categories.index(c) for c in classes]
+            test_labels = test_labels_all[:, cols]
+            test_rows = np.flatnonzero((test_labels >= 0).any(1))
+            W = saved['W'].to(device)
+            b = saved['b'].to(device)
+            test_probs = probabilities(iter_blocks(array, test_rows), W, b, device)
+            for k, name in enumerate(classes):
+                labeled = test_labels[test_rows, k] >= 0
+                y = test_labels[test_rows[labeled], k]
+                test = class_metrics(y, test_probs[labeled, k]) if len(np.unique(y)) == 2 else None
+                old = trained['classes'][name]
+                per_class[name] = {'test': test, 'train': old['train'], 'schedule': old['schedule'],
+                                   'n_train_pos': old['n_train_pos'], 'n_train_neg': old['n_train_neg'],
+                                   'n_test_pos': int((y == 1).sum()), 'n_test_neg': int((y == 0).sum())}
+                r = test or {}
+                print(f"  {name:45s} test F1 {r.get('f1', float('nan')):.3f}  BA {r.get('balanced_accuracy', float('nan')):.3f}")
+            if save_scores:
+                save_test_scores(layer_dir, test_meta['n_rows'], test_labels, test_rows, test_probs)
+
+        groups = group_scores(group_map, per_class)
+        save_results_csv(os.path.join(layer_dir, 'results.csv'), per_class, group_map)
+        write_json(os.path.join(layer_dir, 'results.json'),
+                   {'layer': layer, 'groups': groups, 'classes': per_class, 'skipped': trained.get('skipped', {}),
+                    'settings': settings, 'train_cache': trained['train_cache'],
+                    'test_cache': os.path.abspath(test_cache), 'probe_dir': os.path.abspath(src),
+                    'times_s': {'score': time.time() - t0}})
+        counts = {name: {'group': next(g for g, names in group_map.items() if name in names),
+                         'n_train_pos': r['n_train_pos'], 'n_train_neg': r['n_train_neg'],
+                         'n_test_pos': r['n_test_pos'], 'n_test_neg': r['n_test_neg'], 'trained': True}
+                  for name, r in per_class.items()}
+        write_json(os.path.join(out_dir, 'class_counts.json'),
+                   {'train_cache': trained['train_cache'], 'test_cache': os.path.abspath(test_cache),
+                    'probe_dir': os.path.abspath(probe_dir), 'classes': counts})
+        with open(os.path.join(out_dir, 'class_counts.csv'), 'w', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(['class', 'group', 'n_train_pos', 'n_train_neg', 'n_test_pos', 'n_test_neg'])
+            for name, e in counts.items():
+                w.writerow([name, e['group'], e['n_train_pos'], e['n_train_neg'], e['n_test_pos'], e['n_test_neg']])
+        print(f"layer {layer}: scored in {time.time() - t0:.0f}s -> {layer_dir}", flush=True)

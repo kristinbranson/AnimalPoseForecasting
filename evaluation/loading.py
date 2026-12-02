@@ -1,24 +1,18 @@
 """Loading a trained model and data prepared the way it was trained, for simulation and hidden-state caching.
 
-Configs are read, and datasets built, by the package of the animal (e.g. flyllm): its config.read_config (or
-animals.read_config, if it has one) and prepare.init_datasets. The package is set with set_package (the animal
-profile's PACKAGE), or $APF_PACKAGE; the default is flyllm.
+TODO: these functions are general enough to live in apf.io; move them there.
 """
 import errno
-import importlib
-import os
 import time
 
 import numpy as np
 import torch
 
-APF_PACKAGE = os.environ.get('APF_PACKAGE', 'flyllm')
-
-
-def set_package(name):
-    """Use package `name` (e.g. flyllm) to read configs and build datasets."""
-    global APF_PACKAGE
-    APF_PACKAGE = name
+from apf.io import load_config_from_model_file
+from apf.io import load_model as load_weights
+from apf.models import TransformerModel, initialize_model
+from flyllm.config import read_config
+from flyllm.prepare import init_datasets
 
 
 def load_config(config_path, model_path):
@@ -26,11 +20,6 @@ def load_config(config_path, model_path):
 
     The checkpoint is loaded on the CPU, so CUDA is not initialized before GPU workers are forked.
     """
-    from apf.io import load_config_from_model_file
-    try:
-        read_config = importlib.import_module(f"{APF_PACKAGE}.animals").read_config  # packages for several animals
-    except (ImportError, AttributeError):
-        read_config = importlib.import_module(f"{APF_PACKAGE}.config").read_config
     config = read_config(config_path)
     state = torch.load(model_path, map_location='cpu', weights_only=False)
     load_config_from_model_file(loadmodelfile=model_path, config=config, state=state)
@@ -69,7 +58,6 @@ def load_dataset(config, data_path):
     init_datasets sets config['dataset_params'] to the new dataset's get_params(); they must equal the model's.
     The model's params are put back afterwards, so the next data file is also built from them.
     """
-    init_datasets = importlib.import_module(f"{APF_PACKAGE}.prepare").init_datasets
     model_params = config['dataset_params']
     config['invalfile'] = data_path
     for attempt in range(5):
@@ -94,8 +82,6 @@ def load_dataset(config, data_path):
 
 def load_model(config, dataset, model_path, device):
     """The trained TransformerModel, in eval mode."""
-    from apf.io import load_model as load_weights
-    from apf.models import TransformerModel, initialize_model
     model, _ = initialize_model(config, dataset, device)
     assert type(model) is TransformerModel, f"Unsupported model class {type(model).__name__}"
     load_weights(model_path, model, device, weights_only=False)

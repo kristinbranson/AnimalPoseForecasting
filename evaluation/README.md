@@ -4,18 +4,21 @@ Evaluates a trained model on held-out test data: how realistic its simulations a
 encode. It follows the protocol of the paper (Eyjolfsdottir & Branson, arXiv 2607.19548), and given the paper's
 settings it reproduces the paper's numbers for the paper's models.
 
-    python -m evaluation.evaluate CONFIG MODEL            # submits every unfinished stage to LSF, then exits
-    python -m evaluation.evaluate CONFIG MODEL --status   # what is done, queued, running or failed
-    python -m evaluation.evaluate CONFIG MODEL --dry_run  # prints the bsub commands only
+    python -m evaluation.scripts.evaluate CONFIG MODEL            # submits every unfinished stage to LSF, then exits
+    python -m evaluation.scripts.evaluate CONFIG MODEL --status   # what is done, queued, running or failed
+    python -m evaluation.scripts.evaluate CONFIG MODEL --dry_run  # prints the bsub commands only
 
 Running the first command again resubmits only what hasn't finished and isn't already queued or running, so it also
-resumes a run after a failure or a walltime kill. Without LSF on the machine, the LSF commands are sent to the
-login node via ssh. Useful options:
-- `--gpu_queue gpu_h200`: the queue for every GPU stage.
+resumes a run after a failure or a walltime kill. Without LSF on the machine, the LSF commands are sent to the login
+node via ssh (evaluation/lsf.py). Useful options:
+- `--local`: run every unfinished stage on this machine instead, one after the other (with `--status`: what is done).
 - `--sim_dir DIR`: reuse existing simulated windows instead of simulating.
 - `--max_windows N`: a quick test on N windows.
-- `--res STAGE.KEY=VALUE`: LSF resources per stage.
 - `--stages STAGE ...`: run only some stages.
+- `--out_root`, `--cache_root`: where the results and the hidden-state caches go.
+- LSF: `--gpu_queue gpu_h200` (the queue for every GPU stage), `--cpu_queue`, and `--res STAGE.KEY=VALUE`
+  (resources per stage, e.g. `simulate.n_jobs=32`: the simulation is an array of jobs, each simulating every n-th
+  window).
 
 ## Which data
 
@@ -33,20 +36,21 @@ A run with other data than the defaults gets its own directory, named after them
 protocols for flies:
 
     # the paper's model comparison: probes trained on usertrain, scored on test2 (the defaults)
-    python -m evaluation.evaluate CONFIG MODEL
+    python -m evaluation.scripts.evaluate CONFIG MODEL
 
     # MABe22: probes trained on testtrain (val) and scored on test1 to choose a model ...
-    python -m evaluation.evaluate CONFIG MODEL --probe_train_data val --probe_test_data .../test1_v3.npz \
+    python -m evaluation.scripts.evaluate CONFIG MODEL --probe_train_data val --probe_test_data .../test1_v3.npz \
         --stages cache_train cache_test probes
     # ... then, for the chosen model only, test2's hidden states and its probes scored on them, without retraining
-    python -m evaluation.cache_hidden CONFIG MODEL CACHE_DIR --layers 5 --data .../test2_v3.npz --autocast bf16  # as the run's caches
-    python -m evaluation.apply_probes RUN_DIR/probes CACHE_DIR/test2_v3 OUT_DIR
+    python -m evaluation.scripts.run_cache_hidden CONFIG MODEL CACHE_DIR --layers 5 --data .../test2_v3.npz \
+        --autocast bf16  # as the run's caches
+    python -m evaluation.scripts.apply_probes RUN_DIR/probes CACHE_DIR/test2_v3 OUT_DIR
 
 ## What it measures
 
 | stage | what | output (in OUT_ROOT/\<config\>_\<model\>/) |
 |---|---|---|
-| `simulate` | open-loop simulation of every agent on the test data, in windows of 512 frames prompted with the model's context length (GPU array job) | `sim/*.npy`, one per window |
+| `simulate` | open-loop simulation of every agent on the test data, in windows of 512 frames prompted with the model's context length (on LSF, a GPU array job) | `sim/*.npy`, one per window |
 | `cache_train`, `cache_test` | the hidden state of the probe layer at every frame of the training and test data (causal mask, as in training) | CACHE_ROOT/\<config\>_\<model\>/\<data\>/ |
 | `probes` | a linear probe per labeled category, trained on the training data's hidden states and scored on the test data's: MCC, F1, balanced accuracy, AP | `probes/` |
 | `behaviors` | the animal's behavior detectors on every window, on the real and the simulated side (flies: JAABA chase, wing extension, courtship, and walking) | `behaviors/behavior_scores.npz` |
@@ -59,24 +63,42 @@ and the summary reports how much of it this model covers.
 
 ## Files
 
+The modules in evaluation/ hold the code and know nothing about where it runs; evaluation/scripts/ holds the
+command-line entry points, which parse arguments and call them.
+
 | file | what |
 |---|---|
-| `evaluate.py` | the driver: run directory, stages, LSF submission, summary |
-| `windows.py` | which windows are simulated, window files, checks that simulations match the test track |
-| `loading.py` | the model, its config, and data prepared with the model's normalization and binning (used by `simulate` and `cache_hidden.py`) |
-| `cache_hidden.py` | hidden states at the last position of every context window, for chosen layers, on several GPUs; resumable; also runs on its own |
-| `cache_store.py` | the files of a hidden-state cache, and reading them (`load_cache` for notebooks) |
-| `train_probes.py` | linear probes on cached hidden states, trained on one cache and scored on one or more others |
-| `apply_probes.py` | already trained probes scored on another cache, e.g. the test set once a model is chosen on the validation set |
+| `stages.py` | the evaluation: run directory, settings, the stages, running them one after the other, summary |
+| `simulation_windows.py` | which windows are simulated, window files, checks that simulations match the test track |
+| `loading.py` | the model, its config, and data prepared with the model's normalization and binning |
+| `cache_hidden.py` | hidden states at the last position of every context window, for chosen layers, on several GPUs, resumable; the cache files and reading them (`load_cache` for notebooks) |
+| `probes.py` | linear probes on cached hidden states: trained on one cache and scored on others, or already trained probes scored on another cache |
 | `realism.py` | feature distributions and the real-vs-simulated discriminator |
-| `lsf.py`, `utils.py` | LSF helpers; JSON and npz files written atomically |
-| `animals/` | one profile per animal: everything animal-specific (see `animals/__init__.py`) |
-| `animals/fly.py` | flies: MABe22 test2 split, the paper's 11 probe categories, 29 pose and velocity features, JAABA behaviors, video |
-| `animals/fly_jaaba.py`, `animals/fly_video.py` | JAABA and walking scoring of windows (as `notebooks/jaaba_sim.py`), sample video |
+| `behaviors.py` | JAABA classifiers and a walking detector run on the real and simulated side of each window |
+| `video.py` | sample video of simulated windows |
+| `lsf.py` | running the stages as LSF jobs |
+| `utils.py` | JSON and npz files written atomically, the CPUs a process may use |
+| `animals/fly.py` | everything fly-specific: MABe22 test2 split, the paper's 11 probe categories, 29 pose and velocity features, JAABA classifiers and walking parameters, the video's windows |
+| `scripts/evaluate.py` | submits the evaluation to LSF, or runs it here (`--local`); also runs one stage of a run |
+| `scripts/run_cache_hidden.py` | caches hidden states on its own |
+| `scripts/train_probes.py` | trains probes on one cache and scores them on others |
+| `scripts/apply_probes.py` | scores trained probes on another cache, e.g. the test set once a model is chosen on the validation set |
 
 ## Adding an animal
 
-Write `animals/<animal>.py` with what `animals/__init__.py` lists, and add it to `animals.PROFILES`. The stages
-are the same for every animal. `behaviors` and `video` run only if the profile has them. The configs, datasets
-and models come from the package the profile names (`PACKAGE`, e.g. `flyllm`). That package needs to provide
-`config.read_config` (or `animals.read_config`) and `prepare.init_datasets`.
+For now the only profile is `animals/fly.py`, which `stages.py` uses (`PROFILE`). A profile provides:
+
+| name | what |
+|---|---|
+| `SETTINGS` | overrides of `stages.SETTINGS`, e.g. the test split and the probe categories |
+| `DEFAULT_SHARED_FRAMES` | default `--shared_frames` (a mask of the agent-frames every compared model simulated), or `''` |
+| `REFERENCE_SIM_DIR` | a reference model's simulated windows to compare the window list with, or `None` |
+| `test_data_path(config, settings)` | the test data file (the `test` split) |
+| `load_test_track(config, path)` | a dict with at least `track`, the (n_agents, n_frames, d, n_keypoints) array the windows index into |
+| `features(test, windows, contextl)` | feature names, real and simulated features ({type: (n_agents, n_frames, n_features)}), and `sim_frame` |
+| `LOG_FEATURES` | the feature types compared in symlog space (e.g. velocities) |
+| `BEHAVIORS`, `BEHAVIOR_CONTEXT_FRAMES`, `score_behavior(...)` | optional: the behaviors detected on each window, the real frames they need before it, and the detector |
+| `make_video(track, sim_dir, out_path, n_workers)` | optional: the sample video |
+
+Configs are read with `flyllm.config.read_config` and datasets built with `flyllm.prepare.init_datasets`
+(`loading.py`).

@@ -1,12 +1,20 @@
-"""Helpers for running under LSF, the job scheduler on the Janelia cluster.
+"""Running the evaluation's stages (evaluation/stages.py) as LSF jobs, on the Janelia cluster: each stage is a job
+running `python -m evaluation.scripts.evaluate stage NAME RUN_DIR`, which waits for the jobs of the stages it needs.
+Used by evaluation/scripts/evaluate.py (unless --local).
 
 Imports nothing heavy, so it can be imported before numpy and torch (limit_threads_to_lsf_slots must run before
 they are imported).
 """
+import copy
+import hashlib
 import os
+import re
 import shlex
 import shutil
 import subprocess
+import sys
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 LOGIN_HOST = 'login2'  # where LSF commands are run via ssh when this machine has no LSF
 
@@ -26,11 +34,6 @@ def limit_threads_to_lsf_slots():
     for name in THREAD_COUNT_VARIABLE_NAMES:
         os.environ[name] = slots
     return int(slots)
-
-
-def job_slots():
-    """The LSF job's slot count, or this machine's CPU count outside a job."""
-    return max(1, int(os.environ.get('LSB_DJOB_NUMPROC', os.cpu_count() or 1)))
 
 
 def run_lsf_command(args, timeout=120):
@@ -56,3 +59,109 @@ def run_lsf_command(args, timeout=120):
         raise SystemExit(f"Could not ssh to {LOGIN_HOST} to run {args[0]}: {res.stderr.strip()}\n"
                          f"Run this script on a login node, where LSF is installed.")
     return res
+
+
+# ---------------------------------------------------------------------------
+# Submitting the stages of a run
+# ---------------------------------------------------------------------------
+
+# LSF resources per stage; change with --res stage.key=value (queue=None submits to the default CPU queue)
+# Memory comes with slots and differs per queue (24 slots: ~960 GB on gpu_h100, ~360 GB on gpu_l4). The heaviest
+# stages are probes (the training features in RAM, ~160+ GB for the flies' usertrain_v3 at layer 5) and cache_train.
+# behaviors (flies): ~11 worker-seconds per window, behavior and side, so ~1-1.5 h for 1476 windows with 24 workers.
+# simulate is an array of n_jobs jobs, each simulating every n_jobs-th window.
+RESOURCES = {
+    'simulate': dict(queue='gpu_h100', slots=24, gpus=1, walltime='24:00', n_jobs=16),
+    'cache_train': dict(queue='gpu_h100', slots=24, gpus=4, walltime='24:00'),
+    'cache_test': dict(queue='gpu_h100', slots=24, gpus=4, walltime='12:00'),
+    'probes': dict(queue='gpu_h100', slots=24, gpus=1, walltime='24:00'),
+    'behaviors': dict(queue=None, slots=24, gpus=0, walltime='8:00'),
+    'realism': dict(queue='gpu_h100', slots=24, gpus=1, walltime='12:00'),
+    'video': dict(queue=None, slots=12, gpus=0, walltime='4:00'),
+    'summary': dict(queue=None, slots=8, gpus=0, walltime='2:00'),
+}
+
+
+def parse_resources(assignments, gpu_queue=None, cpu_queue=None):
+    """RESOURCES with the GPU/CPU stages' queues set (if given), then the --res STAGE.KEY=VALUE overrides."""
+    resources = copy.deepcopy(RESOURCES)
+    for r in resources.values():
+        queue = gpu_queue if r.get('gpus') else cpu_queue
+        if queue:
+            r['queue'] = queue
+    for a in assignments:
+        key, sep, value = a.partition('=')
+        stage, dot, field = key.partition('.')
+        if not sep or not dot or stage not in resources:
+            raise SystemExit(f"--res {a!r}: expected stage.key=value with a stage in {list(resources)}")
+        resources[stage][field] = None if value in ('', 'None') else int(value) if value.isdigit() else value
+    return resources
+
+
+def job_prefix(run):
+    """The job names of a run start with this (derived from its directory)."""
+    return 'ev' + hashlib.sha1(run.dir.encode()).hexdigest()[:6]
+
+
+def active_jobs(run):
+    """{stage: state} of this run's queued or running jobs."""
+    prefix = job_prefix(run)
+    res = run_lsf_command(['bjobs', '-noheader', '-o', 'job_name stat', '-J', f"{prefix}_*"])
+    if res.returncode != 0 and 'not found' not in (res.stdout + res.stderr).lower():
+        raise RuntimeError(f"bjobs failed: {res.stdout}{res.stderr}")
+    active = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith(prefix + '_') and parts[1] in (
+                'PEND', 'RUN', 'PSUSP', 'USUSP', 'SSUSP', 'PROV', 'WAIT'):
+            stage = re.sub(r'\[\d+\]$', '', parts[0])[len(prefix) + 1:]
+            active[stage] = parts[1] if stage not in active or parts[1] == 'RUN' else active[stage]
+    return active
+
+
+def bsub_command(run, stage, deps, resources):
+    r = resources[stage]
+    prefix = job_prefix(run)
+    name = f"{prefix}_{stage}"
+    n_jobs = r.get('n_jobs', 1) if stage == 'simulate' else 1
+    array = n_jobs > 1  # every element skips the windows that are already written
+    job = f"{name}[1-{n_jobs}]" if array else name
+    log = run.path('logs', f"{stage}_%J" + ('_%I' if array else '') + '.log')
+    cmd = ['bsub', '-J', job, '-n', str(r['slots']), '-W', r['walltime'], '-o', log]
+    if r.get('queue'):
+        cmd += ['-q', r['queue']]
+    if r.get('gpus'):
+        cmd += ['-gpu', f"num={r['gpus']}"]
+    if deps:
+        cmd += ['-w', ' && '.join(f"done({prefix}_{d})" for d in deps)]
+    inner = f"cd {shlex.quote(REPO_ROOT)} && {shlex.quote(sys.executable)} -m evaluation.scripts.evaluate" \
+            f" stage {stage} {shlex.quote(run.dir)}" + (f" --shard $LSB_JOBINDEX/{n_jobs}" if array else '')
+    return cmd + [inner]
+
+
+def submit(run, resources, dry_run=False):
+    """Submits every stage of the run that is not done, nor already queued or running, with dependencies."""
+    if not dry_run:
+        print("Checking LSF for this run's jobs...", flush=True)
+    active = {} if dry_run else active_jobs(run)
+    os.makedirs(run.path('logs'), exist_ok=True)
+    pending = set()  # stages that are queued or running, or submitted now
+    for stage in run.stages:
+        if run.is_done(stage):
+            print(f"  {stage:<12} done")
+            continue
+        if stage in active:
+            print(f"  {stage:<12} already {active[stage]}")
+            pending.add(stage)
+            continue
+        deps = run.unfinished_dependencies(stage, started=pending)
+        cmd = bsub_command(run, stage, deps, resources)
+        if dry_run:
+            print('  ' + shlex.join(cmd))
+        else:
+            print(f"  {stage:<12} submitting...", end='', flush=True)
+            res = run_lsf_command(cmd, timeout=900)  # bsub can take minutes when LSF is busy
+            if res.returncode != 0:
+                raise RuntimeError(f"bsub failed for {stage}: {res.stdout}{res.stderr}")
+            print(f" {res.stdout.strip()}", flush=True)
+        pending.add(stage)

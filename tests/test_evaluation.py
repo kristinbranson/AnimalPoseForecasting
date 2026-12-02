@@ -9,8 +9,10 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from evaluation import apply_probes, cache_store, realism, train_probes, utils, windows  # noqa: E402
+from evaluation import cache_hidden, realism, simulation_windows, utils  # noqa: E402
 from evaluation.cache_hidden import hidden_last, prepare_store, window_rows  # noqa: E402
+from evaluation.scripts import apply_probes, train_probes  # noqa: E402
+from evaluation.stages import SETTINGS, data_suffix  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +68,7 @@ def test_enumerate_windows():
     # The agent of dataset session 0 is never counted as present, as in the paper's simulation script.
     ds = fake_dataset([(0, 0, 100), (1, 0, 10), (1, 10, 80), (1, 90, 10), (2, 0, 60), (2, 60, 40)],
                       n_agents=3, n_frames=100)
-    ws = windows.enumerate_windows(ds, sim_len=10, first_sim_frame=5)
+    ws = simulation_windows.enumerate_windows(ds, sim_len=10, first_sim_frame=5)
     assert [w['start_frame'] for w in ws] == [15, 25, 35, 45, 65, 75]
     assert [w['session'] for w in ws] == [0, 0, 0, 0, 1, 1]
     assert all(w['agents'] == [1, 2] for w in ws)
@@ -82,15 +84,15 @@ def test_window_files_round_trip(tmp_path):
         tracklets[:, :contextl] = track[agents, start - contextl:start]
         name = f"session_0_startsimframe_{start}_agentid_{'_'.join(map(str, agents))}_simlen_{sim_len}.npy"
         np.save(tmp_path / name, tracklets)
-    ws, prompt = windows.checked_windows(str(tmp_path), track, context_frames=30)
-    assert prompt == contextl and [w['start_frame'] for w in ws] == [50]  # 20 - 30 < 0
-    ws, _ = windows.checked_windows(str(tmp_path), track)
-    assert len(ws) == 2
-    sim_frame = windows.window_sim_frame(ws, 3, 100)
+    with pytest.raises(ValueError, match='does not fit'):  # 20 - 30 < 0: not simulated on this track
+        simulation_windows.checked_windows(str(tmp_path), track, context_frames=30)
+    ws, prompt = simulation_windows.checked_windows(str(tmp_path), track)
+    assert prompt == contextl and [w['start_frame'] for w in ws] == [20, 50]
+    sim_frame = simulation_windows.window_sim_frame(ws, 3, 100)
     assert sim_frame[0, 20] == 1 and sim_frame[2, 29] == 10 and sim_frame[1, 20] == 0
     track[1, 45] += 1  # a prompt frame that no longer matches
     with pytest.raises(AssertionError):
-        windows.checked_windows(str(tmp_path), track)
+        simulation_windows.checked_windows(str(tmp_path), track)
 
 
 def test_window_rows():
@@ -130,13 +132,13 @@ def test_write_json_and_save_npz(tmp_path):
 
 
 def write_cache(cache_dir, X, labels, categories, layer=5, unit_rows=100):
-    """A finished cache as cache_hidden.py writes it: prepare_store, then the hidden states and the unit markers."""
+    """A finished cache as cache_hidden_states writes it: prepare_store, then the hidden states and the unit markers."""
     n = len(X)
     meta = dict(model_path='model.pth', data_path=str(cache_dir), layers=[layer], n_rows=n, d_model=X.shape[1],
                 contextl=4, unit_rows=unit_rows, autocast='off', augment_flip=False, categories=categories,
                 causal_mask=True)
     prepare_store(str(cache_dir), meta, np.zeros(n, np.int32), np.arange(n, dtype=np.int32), labels, overwrite=False)
-    out = np.load(cache_store.layer_path(str(cache_dir), layer), mmap_mode='r+')
+    out = np.load(cache_hidden.layer_path(str(cache_dir), layer), mmap_mode='r+')
     out[:] = X
     out.flush()
     return meta
@@ -148,15 +150,15 @@ def test_cache_written_and_read_back(tmp_path):
     labels = rng.integers(-1, 2, size=(250, 2)).astype(np.int8)
     meta = write_cache(tmp_path, X, labels, ['a', 'b'])
     with pytest.raises(RuntimeError, match='incomplete'):
-        cache_store.load_cache(str(tmp_path), 5)
+        cache_hidden.load_cache(str(tmp_path), 5)
     for u in range(3):
-        open(cache_store.unit_marker(str(tmp_path), u), 'w').close()
-    agents, frames, hidden = cache_store.load_cache(str(tmp_path), 5)
+        open(cache_hidden.unit_marker(str(tmp_path), u), 'w').close()
+    agents, frames, hidden = cache_hidden.load_cache(str(tmp_path), 5)
     np.testing.assert_array_equal(hidden, X)
-    assert frames.tolist() == list(range(250)) and cache_store.cache_layers(meta) == ['5']
+    assert frames.tolist() == list(range(250)) and cache_hidden.cache_layers(meta) == ['5']
     rows = np.array([3, 7, 120, 249])
-    np.testing.assert_array_equal(cache_store.read_rows(hidden, rows, block=64), X[rows])
-    np.testing.assert_array_equal(np.concatenate([x for _, x in cache_store.iter_blocks(hidden, rows, block=3)]),
+    np.testing.assert_array_equal(cache_hidden.read_rows(hidden, rows, block=64), X[rows])
+    np.testing.assert_array_equal(np.concatenate([x for _, x in cache_hidden.iter_blocks(hidden, rows, block=3)]),
                                   X[rows])
 
 
@@ -171,21 +173,19 @@ def test_train_and_apply_probes(tmp_path):
         labels[:10, 1] = 1
         labels[10:20, 1] = 0
         write_cache(tmp_path / name, X, labels, categories, unit_rows=n)
-        open(cache_store.unit_marker(str(tmp_path / name), 0), 'w').close()
+        open(cache_hidden.unit_marker(str(tmp_path / name), 0), 'w').close()
     out = tmp_path / 'probes'
     train_probes.main([str(tmp_path / 'train'), str(tmp_path / 'val'), str(out), '--categories', *categories,
                        '--min_epochs', '3', '--max_epochs', '3', '--lr', '0.05', '--device', 'cpu'])
     trained = utils.read_json(str(out / 'layer_05' / 'results.json'))
     assert trained['classes']['easy']['test']['mcc'] > 0.9 and 'rare' in trained['skipped']
-    sys.argv = ['apply_probes', str(out), str(tmp_path / 'val'), str(tmp_path / 'applied'), '--device', 'cpu']
-    apply_probes.main()
+    apply_probes.main([str(out), str(tmp_path / 'val'), str(tmp_path / 'applied'), '--device', 'cpu'])
     applied = utils.read_json(str(tmp_path / 'applied' / 'layer_05' / 'results.json'))
     assert applied['classes']['easy']['test'] == trained['classes']['easy']['test']
     assert applied['groups']['selected']['mean_mcc'] == trained['groups']['selected']['mean_mcc']
 
 
 def test_run_directory_suffix_names_the_data():
-    from evaluation.evaluate import SETTINGS, data_suffix
     defaults = dict(SETTINGS)
     assert data_suffix(defaults, defaults) == ''
     mabe22 = {**defaults, 'probe_train_data': 'val', 'probe_test_data': ['/data/test1_v3.npz']}

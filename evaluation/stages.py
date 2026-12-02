@@ -1,85 +1,64 @@
-"""Evaluate a trained model on held-out test data, on the cluster: how well it simulates, and what its hidden states
-encode. The protocol is that of the paper (Eyjolfsdottir & Branson, arXiv 2607.19548).
+"""The evaluation of a trained model on held-out test data: how well it simulates, and what its hidden states encode.
+The protocol is that of the paper (Eyjolfsdottir & Branson, arXiv 2607.19548). This module knows nothing about where
+the stages run: evaluation/scripts/evaluate.py submits them to LSF (evaluation/lsf.py), or runs them on this machine.
 
-    python -m evaluation.evaluate CONFIG MODEL                # submits every unfinished stage to LSF and exits
-    python -m evaluation.evaluate CONFIG MODEL --status       # what is done, running, or failed
-    python -m evaluation.evaluate CONFIG MODEL --dry_run      # print the bsub commands only
-
-Running the first command again resubmits only what has not finished (and is not already queued or running), so it
-also resumes after a failure or a walltime kill. Results go to OUT_ROOT/<config name>_<model name>/ (--out_root),
-the large hidden-state caches to CACHE_ROOT/<same name>/ (--cache_root).
+A run is a directory with run.json (the model, the data and the settings) and the stages' outputs. Results go to
+OUT_ROOT/<config name>_<model name>/, the large hidden-state caches to CACHE_ROOT/<same name>/.
 
 Which data each part uses, as a split name (train, val: the config's intrainfile and invalfile; test: the profile's
 test file) or a file path:
-    --sim_data            simulate, behaviors, realism, video (default test)
-    --probe_train_data    the probes' training data (default train)
-    --probe_test_data     the data the probes are scored on; several are scored separately (default test)
+    sim_data            simulate, behaviors, realism, video (default test)
+    probe_train_data    the probes' training data (default train)
+    probe_test_data     the data the probes are scored on; several are scored separately (default test)
 A run with other data than the defaults gets its own directory, named after them; the hidden-state caches are shared
-(one per data file). --stages runs only some stages, e.g. the MABe22 protocol, probes trained on val and scored on
-test1 to choose a model:
-    python -m evaluation.evaluate CONFIG MODEL --probe_train_data val --probe_test_data TEST1_FILE \
-        --stages cache_train cache_test probes
-and once a model is chosen, its probes scored on test2 with evaluation/apply_probes.py.
+(one per data file).
 
 The animal-specific parts (how the test data is found and loaded, which features are compared, which behaviors are
-detected, the probe categories, the video) come from the animal's profile in evaluation/animals/ (--animal, default
-the config's 'animal' entry, or fly).
+detected, the probe categories, the video) come from the animal's profile, for now only evaluation/animals/fly.py.
 
-Stages, as LSF jobs with dependencies:
-    simulate      GPU array. Open-loop simulation on the test data: windows of sim_len simulated frames, every
-                  `stride` frames, each prompted with the model's context length of real frames, simulating every
-                  agent present (evaluation/windows.py); one .npy per window in sim/. Skipped with --sim_dir, which
-                  reuses existing windows.
+Stages:
+    simulate      GPU. Open-loop simulation on the test data: windows of sim_len simulated frames, every `stride`
+                  frames, each prompted with the model's context length of real frames, simulating every agent present
+                  (evaluation/simulation_windows.py); one .npy per window in sim/. Can be split into shards (e.g. an
+                  LSF array job). Skipped with an external sim_dir, which reuses existing windows.
     cache_train   GPU. Hidden states of layer probe_layer at every frame of the probes' training data
     cache_test    (evaluation/cache_hidden.py: causal mask, the model's dataset_params), and of their test data.
     probes        GPU. A linear probe per labeled category, trained on the training data's hidden states and scored
-                  on each test data's (evaluation/train_probes.py); MCC, F1, balanced accuracy, AP.
-    behaviors     CPU. The profile's behavior detectors on every window, on the real and the simulated side.
-                  Only for animals whose profile has behaviors.
+                  on each test data's (evaluation/probes.py); MCC, F1, balanced accuracy, AP.
+    behaviors     CPU. The profile's behavior detectors on every window, on the real and the simulated side
+                  (evaluation/behaviors.py).
     realism       GPU. Feature distributions (histograms; Wasserstein distance / support, and KL) and the accuracy of
                   a real-vs-simulated discriminator (evaluation/realism.py), on the first frames_chunk_for_eval
                   simulated frames and on all of them.
-    video         CPU. Sample windows rendered from sim/. Only for animals whose profile makes videos.
+    video         CPU. Sample windows rendered from sim/ (evaluation/video.py).
     summary       CPU. results.json and results.md: the headline numbers, plus behavior rates by distance to prompt.
 
-Comparisons between models use only agent-frames every model simulated: --shared_frames (keys 'first' and 'all',
-shape (n_agents, n_frames)) is intersected with this model's simulated frames, and the coverage is reported. All
-per-frame outputs are saved (sim/, behaviors/behavior_scores.npz, realism/distributions.npz), so several models can
-later be summarized together on any frame set.
-
-Stages can also be run directly, e.g. for testing:  python -m evaluation.evaluate stage NAME RUN_DIR [--shard i]
+Comparisons between models use only agent-frames every model simulated: shared_frames (keys 'first' and 'all', shape
+(n_agents, n_frames)) is intersected with this model's simulated frames, and the coverage is reported. All per-frame
+outputs are saved (sim/, behaviors/behavior_scores.npz, realism/distributions.npz), so several models can later be
+summarized together on any frame set.
 """
+import glob
 import os
-import sys
+import shutil
+import time
 
-_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _REPO_ROOT not in sys.path:
-    sys.path.insert(0, _REPO_ROOT)
+import numpy as np
+import torch
 
-from evaluation.lsf import job_slots, limit_threads_to_lsf_slots, run_lsf_command  # noqa: E402
+from apf.simulation import simulate
+from evaluation import loading
+from evaluation.animals import fly
+from evaluation.cache_hidden import cache_hidden_states, is_complete, layer_tag
+from evaluation.probes import ACTION_GROUPS, train_and_score
+from evaluation.realism import classify_real_fake, feature_distributions
+from evaluation.simulation_windows import checked_windows, enumerate_windows, window_sim_frame
+from evaluation.utils import n_cpus, read_json, save_npz, write_json
 
-limit_threads_to_lsf_slots()  # before numpy and torch are imported
-os.environ.setdefault('TQDM_DISABLE', '1')  # simulate() draws a progress bar per window; keep the logs readable
+# The animal profile. For now there is only the flies'.
+PROFILE = fly
 
-import argparse  # noqa: E402
-import copy  # noqa: E402
-import glob  # noqa: E402
-import hashlib  # noqa: E402
-import re  # noqa: E402
-import shlex  # noqa: E402
-import shutil  # noqa: E402
-import time  # noqa: E402
-
-import numpy as np  # noqa: E402
-
-from evaluation import animals  # noqa: E402
-from evaluation.utils import read_json, save_npz, write_json  # noqa: E402
-
-DEFAULT_OUT_ROOT = os.environ.get('APF_EVAL_OUT_ROOT',
-                                  "/groups/branson/home/eyjolfsdottire/AnimalPoseForecastingData/paper_eval")
-DEFAULT_CACHE_ROOT = os.environ.get('APF_EVAL_CACHE_ROOT', "/nrs/branson/AnimalPoseForecasting/paper_eval_cache")
-
-# Settings of every animal; a profile's SETTINGS override and extend them
+# Settings of every animal; the profile's SETTINGS override and extend them
 SETTINGS = {
     # data: a split name (train, val, test) or a file path
     'sim_data': 'test', 'probe_train_data': 'train', 'probe_test_data': ['test'],
@@ -90,7 +69,7 @@ SETTINGS = {
     # probes: min_epochs 5, max_epochs 100, lr 1e-4 as in the paper
     'probe_layer': 5, 'probe_categories': [], 'probe_min_labeled': 500,
     'probe_min_epochs': 5, 'probe_max_epochs': 100, 'probe_lr': 1e-4,
-    # feature distributions and discriminator
+    # feature distributions and discriminator (the paper's)
     'n_bins': 1000, 'kl_eps': 1e-4, 'discr_epochs': 3, 'discr_mlp_layers': [128, 256, 128],
 }
 
@@ -101,20 +80,6 @@ DEPENDENCIES = {
     'simulate': [], 'cache_train': [], 'cache_test': [], 'probes': ['cache_train', 'cache_test'],
     'behaviors': ['simulate'], 'realism': ['simulate'], 'video': ['simulate'],
     'summary': ['probes', 'behaviors', 'realism'],
-}
-# LSF resources per stage; change with --res stage.key=value (queue=None submits to the default CPU queue)
-# Memory comes with slots and differs per queue (24 slots: ~960 GB on gpu_h100, ~360 GB on gpu_l4). The heaviest
-# stages are probes (the training features in RAM, ~160+ GB for the flies' usertrain_v3 at layer 5) and cache_train.
-# behaviors (flies): ~11 worker-seconds per window, behavior and side, so ~1-1.5 h for 1476 windows with 24 workers.
-RESOURCES = {
-    'simulate': dict(queue='gpu_h100', slots=24, gpus=1, walltime='24:00', n_jobs=16),
-    'cache_train': dict(queue='gpu_h100', slots=24, gpus=4, walltime='24:00'),
-    'cache_test': dict(queue='gpu_h100', slots=24, gpus=4, walltime='12:00'),
-    'probes': dict(queue='gpu_h100', slots=24, gpus=1, walltime='24:00'),
-    'behaviors': dict(queue=None, slots=24, gpus=0, walltime='8:00'),
-    'realism': dict(queue='gpu_h100', slots=24, gpus=1, walltime='12:00'),
-    'video': dict(queue=None, slots=12, gpus=0, walltime='4:00'),
-    'summary': dict(queue=None, slots=8, gpus=0, walltime='2:00'),
 }
 
 
@@ -145,9 +110,13 @@ def data_suffix(settings, defaults):
     return suffix
 
 
-def with_data_defaults(settings, profile):
+def default_settings(profile=PROFILE):
+    return {**SETTINGS, **profile.SETTINGS}
+
+
+def with_data_defaults(settings, profile=PROFILE):
     """Settings with the data settings filled in from the defaults (runs started before they existed lack them)."""
-    defaults = {**SETTINGS, **profile.SETTINGS}
+    defaults = default_settings(profile)
     return {**{k: defaults[k] for k in DATA_SETTINGS}, **settings}
 
 
@@ -167,7 +136,7 @@ class Run:
     def __init__(self, run_dir):
         self.dir = os.path.abspath(run_dir)
         self.info = read_json(os.path.join(self.dir, 'run.json'))
-        self.profile = animals.get(self.info['animal'])
+        self.profile = PROFILE
         self.settings = with_data_defaults(self.info['settings'], self.profile)
         self.config_path, self.model_path = self.info['config_path'], self.info['model_path']
         self.cache_dir = self.info['cache_dir']
@@ -182,9 +151,6 @@ class Run:
 
     def done_path(self, stage, shard=None):
         return self.path('done', stage if shard is None else f"{stage}.{shard}")
-
-    def n_shards(self, stage):
-        return self.info['resources'][stage].get('n_jobs', 1) if stage == 'simulate' else 1
 
     def sim_progress(self):
         """(windows written, windows in total), or None before the window list exists."""
@@ -203,22 +169,28 @@ class Run:
             return self.info['external_sim'] or (progress is not None and progress[0] == progress[1])
         if stage in ('cache_train', 'cache_test'):
             # caches are shared by the runs of a model: done when every cache this run needs is complete
-            return all(cache_complete(cache_subdir(self, path), self.settings['probe_layer'])
+            return all(is_complete(cache_subdir(self, path), self.settings['probe_layer'])
                        for path in self.cache_paths(stage))
         return os.path.exists(self.done_path(stage))
+
+    def unfinished_dependencies(self, stage, started=()):
+        """The stages `stage` waits for: those it needs that are not done. Raises SystemExit if one of them is
+        neither done nor started (`started`: stages that are running, queued, or run before this one)."""
+        # the summary covers the stages of this run; the other stages need theirs done, or run here
+        deps = [d for d in DEPENDENCIES[stage] if not self.is_done(d) and (stage != 'summary' or d in self.stages)]
+        missing = [d for d in deps if d not in started]
+        if missing:
+            raise SystemExit(f"{stage} needs {missing}, which are neither done nor running"
+                             + ('' if all(d in self.stages for d in missing) else "; add them to --stages"))
+        return deps
 
     def mark_done(self, stage, shard=None):
         os.makedirs(self.path('done'), exist_ok=True)
         write_json(self.done_path(stage, shard), {'time': time.time(), 'host': os.uname().nodename})
 
-    def job_prefix(self):
-        return 'ev' + hashlib.sha1(self.dir.encode()).hexdigest()[:6]
-
     def config(self):
         """The config with the model's stored config and dataset_params overlaid."""
         if self._config is None:
-            from evaluation import loading
-            loading.set_package(self.profile.PACKAGE)
             self._config = loading.load_config(self.config_path, self.model_path)
         return self._config
 
@@ -277,7 +249,6 @@ def comparison_frames(run, sim_frame):
 
 def windows_for(run, track_array):
     """The run's simulated windows that fit the test track, prompts verified, and the prompt length."""
-    from evaluation.windows import checked_windows
     return checked_windows(run.sim_dir, track_array, getattr(run.profile, 'BEHAVIOR_CONTEXT_FRAMES', 0),
                            run.info.get('max_windows'))
 
@@ -286,14 +257,9 @@ def windows_for(run, track_array):
 # Simulation
 # ---------------------------------------------------------------------------
 
-def stage_simulate(run, shard):
-    import torch
-    from apf.simulation import simulate
-    from evaluation import loading
-    from evaluation.windows import enumerate_windows
-
+def stage_simulate(run, shard=1, n_shards=1):
+    """Simulates the windows k with k % n_shards == shard - 1 that aren't written yet (all of them by default)."""
     s = run.settings
-    n_shards = run.n_shards('simulate')
     config = run.config()
     test_path = run.data_path(s['sim_data'], config)
     t0 = time.time()
@@ -354,25 +320,14 @@ def cache_subdir(run, path):
     return os.path.join(run.cache_dir, os.path.splitext(os.path.basename(path))[0])
 
 
-def cache_complete(cache_dir, layer):
-    from evaluation.cache_store import missing_units, read_meta
-    if not os.path.exists(os.path.join(cache_dir, 'meta.json')):
-        return False
-    meta = read_meta(cache_dir)
-    return layer in meta['layers'] and not missing_units(cache_dir, meta)[0]
-
-
 def stage_cache(run, stage):
-    from evaluation import cache_hidden
     config = run.config()
-    cache_hidden.main([run.config_path, run.model_path, run.cache_dir, '--layers', str(run.settings['probe_layer']),
-                       '--data', *run.cache_paths(stage, config), '--autocast', cache_autocast(run, config),
-                       '--unit_rows', '50000', '--package', run.profile.PACKAGE])
+    cache_hidden_states(run.config_path, run.model_path, run.cache_dir, str(run.settings['probe_layer']),
+                        run.cache_paths(stage, config), autocast=cache_autocast(run, config), unit_rows=50_000)
 
 
 def probe_results_paths(run):
-    """{test data name: results.json of the probes scored on it}, as train_probes.py lays them out."""
-    from evaluation.cache_store import layer_tag
+    """{test data name: results.json of the probes scored on it}, as probes.train_and_score lays them out."""
     tests = run.settings['probe_test_data']
     layer = f"layer_{layer_tag(run.settings['probe_layer'])}"
     if len(tests) == 1:
@@ -383,19 +338,14 @@ def probe_results_paths(run):
 
 
 def stage_probes(run):
-    from evaluation import train_probes
     s = run.settings
     config = run.config()
-    if s['probe_categories']:
-        categories = ['--categories', *s['probe_categories']]
-    else:  # every category of the profile's group set (train_probes.GROUP_SETS)
-        categories = ['--group_set', getattr(run.profile, 'PROBE_GROUP_SET', 'fly')]
+    group_map = {'selected': s['probe_categories']} if s['probe_categories'] else ACTION_GROUPS
     train_cache = cache_subdir(run, run.cache_paths('cache_train', config)[0])
     test_caches = [cache_subdir(run, p) for p in run.cache_paths('cache_test', config)]
-    train_probes.main([train_cache, *test_caches, run.path('probes'),
-                       '--layers', str(s['probe_layer']), *categories,
-                       '--min_labeled', str(s['probe_min_labeled']), '--min_epochs', str(s['probe_min_epochs']),
-                       '--max_epochs', str(s['probe_max_epochs']), '--lr', str(s['probe_lr']), '--overwrite'])
+    train_and_score(train_cache, test_caches, run.path('probes'), group_map, layers=[str(s['probe_layer'])],
+                    lr=s['probe_lr'], min_epochs=s['probe_min_epochs'], max_epochs=s['probe_max_epochs'],
+                    min_labeled=s['probe_min_labeled'], overwrite=True)
     run.mark_done('probes')
 
 
@@ -404,7 +354,6 @@ def stage_probes(run):
 # ---------------------------------------------------------------------------
 
 def stage_behaviors(run):
-    from evaluation.windows import window_sim_frame
     config = run.config()
     t0 = time.time()
     track = load_test_track(run, config)['track']
@@ -418,7 +367,7 @@ def stage_behaviors(run):
             part = os.path.join(out_dir, f"part_{side}_{behavior}.npz")
             if not os.path.exists(part):
                 t1 = time.time()
-                result = run.profile.score_behavior(behavior, track, windows, simulated, run.settings, job_slots())
+                result = run.profile.score_behavior(behavior, track, windows, simulated, run.settings, n_cpus())
                 save_npz(part, **result)
                 on = result['behavior'][result['scored']]
                 print(f"  {behavior:<16} {side:<4} {time.time() - t1:6.0f}s  {100 * on.mean():.2f}% of "
@@ -437,8 +386,6 @@ def stage_behaviors(run):
 # ---------------------------------------------------------------------------
 
 def stage_realism(run):
-    import torch
-    from evaluation.realism import classify_real_fake, feature_distributions
     s = run.settings
     config = run.config()
     t0 = time.time()
@@ -495,7 +442,7 @@ def stage_video(run):
     test = load_test_track(run, config)
     os.makedirs(run.path('video'), exist_ok=True)
     out_path = run.path('video', 'simulation_samples.mp4')
-    shown = run.profile.make_video(test['track'], run.sim_dir, out_path, job_slots())
+    shown = run.profile.make_video(test['track'], run.sim_dir, out_path, n_cpus())
     write_json(run.path('video', 'windows.json'),
                [dict(label=l, first_sim_frame=st, agents=a, file=f) for l, st, a, f in shown])
     print(f"{len(shown)} windows -> {out_path}", flush=True)
@@ -544,8 +491,7 @@ def stage_summary(run):
     s = run.settings
     k = s['frames_chunk_for_eval']
     frame_labels = [('first', f'first {k}'), ('all', f"all {s['sim_len']}")]
-    results = {'config_path': run.config_path, 'model_path': run.model_path, 'animal': run.info['animal'],
-               'settings': s}
+    results = {'config_path': run.config_path, 'model_path': run.model_path, 'settings': s}
     lines = [f"# {os.path.basename(run.dir)}", "", f"config `{run.config_path}`  ", f"model `{run.model_path}`"]
     if 'probes' in run.stages:
         results['probes'] = {name: probe_summary(path, s['probe_categories'])
@@ -609,13 +555,18 @@ def stage_summary(run):
     run.mark_done('summary')
 
 
-def run_stage(name, run_dir, shard):
+# ---------------------------------------------------------------------------
+# Running the stages
+# ---------------------------------------------------------------------------
+
+def run_stage(name, run_dir, shard=1, n_shards=1):
+    """Runs one stage of the run in run_dir in this process (shard i of n: simulate only)."""
     run = Run(run_dir)
-    print(f"=== stage {name}{'' if shard is None else f' {shard}'} of {run.dir} on {os.uname().nodename} ===",
-          flush=True)
+    part = f" {shard}/{n_shards}" if n_shards > 1 else ''
+    print(f"=== stage {name}{part} of {run.dir} on {os.uname().nodename} ===", flush=True)
     t0 = time.time()
     if name == 'simulate':
-        stage_simulate(run, shard or 1)
+        stage_simulate(run, shard, n_shards)
     elif name in ('cache_train', 'cache_test'):
         stage_cache(run, name)
     else:
@@ -624,77 +575,19 @@ def run_stage(name, run_dir, shard):
     print(f"=== stage {name} done in {(time.time() - t0) / 60:.1f} min ===", flush=True)
 
 
-# ---------------------------------------------------------------------------
-# Submission
-# ---------------------------------------------------------------------------
-
-def active_jobs(run):
-    """{stage: state} of this run's queued or running jobs."""
-    res = run_lsf_command(['bjobs', '-noheader', '-o', 'job_name stat', '-J', f"{run.job_prefix()}_*"])
-    if res.returncode != 0 and 'not found' not in (res.stdout + res.stderr).lower():
-        raise RuntimeError(f"bjobs failed: {res.stdout}{res.stderr}")
-    active = {}
-    for line in res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0].startswith(run.job_prefix() + '_') and parts[1] in (
-                'PEND', 'RUN', 'PSUSP', 'USUSP', 'SSUSP', 'PROV', 'WAIT'):
-            stage = re.sub(r'\[\d+\]$', '', parts[0])[len(run.job_prefix()) + 1:]
-            active[stage] = parts[1] if stage not in active or parts[1] == 'RUN' else active[stage]
-    return active
-
-
-def bsub_command(run, stage, deps):
-    r = run.info['resources'][stage]
-    name = f"{run.job_prefix()}_{stage}"
-    array = stage == 'simulate'  # every element skips the windows that are already written
-    job = f"{name}[1-{run.n_shards(stage)}]" if array else name
-    log = run.path('logs', f"{stage}_%J" + ('_%I' if array else '') + '.log')
-    cmd = ['bsub', '-J', job, '-n', str(r['slots']), '-W', r['walltime'], '-o', log]
-    if r.get('queue'):
-        cmd += ['-q', r['queue']]
-    if r.get('gpus'):
-        cmd += ['-gpu', f"num={r['gpus']}"]
-    if deps:
-        cmd += ['-w', ' && '.join(f"done({run.job_prefix()}_{d})" for d in deps)]
-    inner = f"cd {shlex.quote(_REPO_ROOT)} && {shlex.quote(sys.executable)} -m evaluation.evaluate" \
-            f" stage {stage} {shlex.quote(run.dir)}" + (" --shard $LSB_JOBINDEX" if array else '')
-    return cmd + [inner]
-
-
-def submit(run, dry_run):
-    if not dry_run:
-        print("Checking LSF for this run's jobs...", flush=True)
-    active = {} if dry_run else active_jobs(run)
-    os.makedirs(run.path('logs'), exist_ok=True)
-    pending = set()  # stages that are queued or running, or submitted now
+def run_local(run):
+    """Runs every unfinished stage of the run, one after the other, in this process."""
+    todo = [stage for stage in run.stages if not run.is_done(stage)]
     for stage in run.stages:
-        if run.is_done(stage):
-            print(f"  {stage:<12} done")
-            continue
-        if stage in active:
-            print(f"  {stage:<12} already {active[stage]}")
-            pending.add(stage)
-            continue
-        # the summary covers the stages of this run; the other stages need theirs done, or run here
-        deps = [d for d in DEPENDENCIES[stage] if not run.is_done(d) and (stage != 'summary' or d in run.stages)]
-        missing = [d for d in deps if d not in pending]
-        if missing:
-            raise SystemExit(f"{stage} needs {missing}, which are neither done nor submitted"
-                               + ('' if all(d in run.stages for d in missing) else "; add them to --stages"))
-        cmd = bsub_command(run, stage, deps)
-        if dry_run:
-            print('  ' + shlex.join(cmd))
-        else:
-            print(f"  {stage:<12} submitting...", end='', flush=True)
-            res = run_lsf_command(cmd, timeout=900)  # bsub can take minutes when LSF is busy
-            if res.returncode != 0:
-                raise RuntimeError(f"bsub failed for {stage}: {res.stdout}{res.stderr}")
-            print(f" {res.stdout.strip()}", flush=True)
-        pending.add(stage)
+        print(f"  {stage:<12} {'to run' if stage in todo else 'done'}")
+    for k, stage in enumerate(todo):
+        run.unfinished_dependencies(stage, started=todo[:k])
+        run_stage(stage, run.dir)
 
 
-def status(run):
-    active = active_jobs(run)
+def print_status(run, active=None):
+    """What is done, and, given {stage: state} of a scheduler's jobs (`active`), queued or running."""
+    active = active or {}
     print(f"Run:   {run.dir}\nCache: {run.cache_dir}\nSims:  {run.sim_dir}\n")
     for stage in run.stages:
         if run.is_done(stage):
@@ -702,7 +595,7 @@ def status(run):
         elif stage in active:
             state = active[stage]
         else:
-            state = 'not running'
+            state = 'not done'
             logs = sorted(glob.glob(run.path('logs', f"{stage}_*.log")), key=os.path.getmtime)
             if logs:
                 state += f" (last log: {logs[-1]})"
@@ -713,127 +606,65 @@ def status(run):
         print(f"\nResults: {run.path('results.md')}")
 
 
-def parse_resources(assignments, gpu_queue=None, cpu_queue=None):
-    """RESOURCES with the GPU/CPU stages' queues set (if given), then the --res STAGE.KEY=VALUE overrides."""
-    resources = copy.deepcopy(RESOURCES)
-    for r in resources.values():
-        queue = gpu_queue if r.get('gpus') else cpu_queue
-        if queue:
-            r['queue'] = queue
-    for a in assignments:
-        key, sep, value = a.partition('=')
-        stage, dot, field = key.partition('.')
-        if not sep or not dot or stage not in resources:
-            raise SystemExit(f"--res {a!r}: expected stage.key=value with a stage in {list(resources)}")
-        resources[stage][field] = None if value in ('', 'None') else int(value) if value.isdigit() else value
-    return resources
+def create_run(config_path, model_path, out_root, cache_root, data=None, sim_dir=None, shared_frames=None,
+               stages=None, cache_autocast='match', max_windows=None, force=False, existing_only=False):
+    """Creates the run directory of a model, or checks that an existing one has the same settings; returns its Run.
 
-
-def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if argv and argv[0] == 'stage':
-        p = argparse.ArgumentParser(prog='python -m evaluation.evaluate stage')
-        p.add_argument('name', choices=ALL_STAGES)
-        p.add_argument('run_dir')
-        p.add_argument('--shard', type=int, default=None)
-        args = p.parse_args(argv[1:])
-        run_stage(args.name, args.run_dir, args.shard)
-        return
-
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('config_path')
-    p.add_argument('model_path')
-    p.add_argument('--animal', default=None,
-                   help=f"evaluation profile {list(animals.PROFILES)} (default: the config's 'animal' entry, or fly)")
-    p.add_argument('--status', action='store_true')
-    p.add_argument('--dry_run', action='store_true')
-    p.add_argument('--out_root', default=DEFAULT_OUT_ROOT, help="default: $APF_EVAL_OUT_ROOT or %(default)s")
-    p.add_argument('--cache_root', default=DEFAULT_CACHE_ROOT, help="default: $APF_EVAL_CACHE_ROOT or %(default)s")
-    p.add_argument('--sim_dir', default=None, help="reuse these simulation windows instead of simulating")
-    p.add_argument('--shared_frames', default=None,
-                   help="mask of the agent-frames every compared model simulated (default: the profile's; '' for "
-                        "none)")
-    p.add_argument('--sim_data', default=None,
-                   help="data to simulate (and to compare simulations with): train, val, test (the profile's test "
-                        "file) or a file path; default: the profile's setting (test)")
-    p.add_argument('--probe_train_data', default=None,
-                   help="data to train the probes on: train, val, test or a file path; default: the profile's setting "
-                        "(train)")
-    p.add_argument('--probe_test_data', nargs='+', default=None,
-                   help="data to score the probes on, each separately: train, val, test or file paths; default: the "
-                        "profile's setting (test)")
-    p.add_argument('--stages', nargs='+', default=None, choices=ALL_STAGES,
-                   help="run only these stages (default: all); the stages they need must be done or listed too")
-    p.add_argument('--cache_autocast', choices=['match', 'off', 'tf32', 'bf16'], default='match',
-                   help="precision of the hidden-state pass: match = bf16 if the model was trained with autocast")
-    p.add_argument('--gpu_queue', default=None,
-                   help="queue for every GPU stage (simulate, cache_*, probes, realism), e.g. gpu_h200")
-    p.add_argument('--cpu_queue', default=None,
-                   help="queue for the CPU stages (behaviors, video, summary); default: LSF's default queue")
-    p.add_argument('--res', action='append', default=[], metavar='STAGE.KEY=VALUE',
-                   help="LSF resources, e.g. simulate.n_jobs=32, behaviors.slots=64, probes.queue=gpu_h100")
-    p.add_argument('--max_windows', type=int, default=None, help="use only the first windows (testing)")
-    p.add_argument('--force', action='store_true', help="start this run over if its settings changed")
-    args = p.parse_args(argv)
-
-    config_path, model_path = os.path.abspath(args.config_path), os.path.abspath(args.model_path)
+    Args:
+        data: {data setting: split name or file path(s)} overriding the defaults (sim_data, probe_train_data,
+            probe_test_data).
+        sim_dir: reuse these simulation windows instead of simulating.
+        shared_frames: mask of the agent-frames every compared model simulated (None: the profile's, if sim_data is
+            the test split; '': none).
+        stages: run only these stages (None: all).
+        cache_autocast: precision of the hidden-state pass: 'match' = bf16 if the model was trained with autocast.
+        max_windows: use only the first windows (testing).
+        force: start the run over (deleting its results) if its settings changed, instead of failing.
+        existing_only: only return the Run of an existing directory (e.g. to print its status), changing nothing.
+    """
+    config_path, model_path = os.path.abspath(config_path), os.path.abspath(model_path)
     for path in [config_path, model_path]:
         if not os.path.exists(path):
             raise SystemExit(f"Not found: {path}")
-    animal = args.animal or animals.animal_of(read_json(config_path))
-    profile = animals.get(animal)
-    defaults = {**SETTINGS, **profile.SETTINGS}
+    defaults = default_settings()
     settings = dict(defaults)
-    for key in DATA_SETTINGS:
-        value = getattr(args, key)
-        if value is not None:
-            specs = value if isinstance(value, list) else [value]
-            for spec in specs:
-                if spec not in SPLITS and not os.path.exists(spec):
-                    raise SystemExit(f"--{key}: {spec} is neither a split ({SPLITS}) nor an existing file")
-            specs = [spec if spec in SPLITS else os.path.abspath(spec) for spec in specs]
-            settings[key] = specs if isinstance(value, list) else specs[0]
-    # the profile's shared frames are a mask of its test data
-    shared_frames = args.shared_frames
-    if shared_frames is None:
-        shared_frames = profile.DEFAULT_SHARED_FRAMES if settings['sim_data'] == 'test' else ''
+    for key, value in (data or {}).items():
+        if value is None:
+            continue
+        specs = value if isinstance(value, list) else [value]
+        for spec in specs:
+            if spec not in SPLITS and not os.path.exists(spec):
+                raise SystemExit(f"--{key}: {spec} is neither a split ({SPLITS}) nor an existing file")
+        specs = [spec if spec in SPLITS else os.path.abspath(spec) for spec in specs]
+        settings[key] = specs if isinstance(value, list) else specs[0]
+    if shared_frames is None:  # the profile's shared frames are a mask of its test data
+        shared_frames = PROFILE.DEFAULT_SHARED_FRAMES if settings['sim_data'] == 'test' else ''
     if shared_frames and not os.path.exists(shared_frames):
         raise SystemExit(f"Shared frames file not found: {shared_frames} (pass --shared_frames '' for none)")
     name = run_name(config_path, model_path)
-    run_dir = os.path.join(args.out_root, name + data_suffix(settings, defaults))
+    run_dir = os.path.join(out_root, name + data_suffix(settings, defaults))
     info = {
-        'config_path': config_path, 'model_path': model_path, 'animal': animal,
+        'config_path': config_path, 'model_path': model_path,
         'model_mtime': os.path.getmtime(model_path), 'model_size': os.path.getsize(model_path),
-        'settings': settings, 'cache_dir': os.path.join(args.cache_root, name),
-        'sim_dir': os.path.abspath(args.sim_dir) if args.sim_dir else os.path.join(run_dir, 'sim'),
-        'external_sim': bool(args.sim_dir), 'shared_frames': os.path.abspath(shared_frames) if shared_frames else '',
-        'cache_autocast': args.cache_autocast, 'max_windows': args.max_windows,
-        'stages': args.stages,
-        'resources': parse_resources(args.res, args.gpu_queue, args.cpu_queue),
+        'settings': settings, 'cache_dir': os.path.join(cache_root, name),
+        'sim_dir': os.path.abspath(sim_dir) if sim_dir else os.path.join(run_dir, 'sim'),
+        'external_sim': bool(sim_dir), 'shared_frames': os.path.abspath(shared_frames) if shared_frames else '',
+        'cache_autocast': cache_autocast, 'max_windows': max_windows, 'stages': stages,
     }
     run_file = os.path.join(run_dir, 'run.json')
-    if args.status:
+    if existing_only:
         if not os.path.exists(run_file):
             raise SystemExit(f"No run at {run_dir}")
-        status(Run(run_dir))
-        return
+        return Run(run_dir)
     if os.path.exists(run_file):
         old = read_json(run_file)
-        old['settings'] = with_data_defaults(old['settings'], profile)
-        changed = [k for k in info if k not in ('resources', 'stages') and old.get(k) != info[k]]
-        if changed and not args.force:
+        old['settings'] = with_data_defaults(old['settings'])
+        changed = [k for k in info if k != 'stages' and old.get(k) != info[k]]
+        if changed and not force:
             raise SystemExit(f"{run_dir} was started with different {changed}; restore them, or pass --force to "
                              f"delete its results and start over")
         if changed:
             print(f"Deleting {run_dir} (settings changed: {changed})")
             shutil.rmtree(run_dir)
     write_json(run_file, info)
-    run = Run(run_dir)
-    print(f"Run {run.dir}")
-    submit(run, args.dry_run)
-    if not args.dry_run:
-        print(f"\nCheck progress with the same command and --status")
-
-
-if __name__ == '__main__':
-    main()
+    return Run(run_dir)

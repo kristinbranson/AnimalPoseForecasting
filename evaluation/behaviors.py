@@ -1,156 +1,32 @@
-"""Window-by-window JAABA and walking scoring of simulated fly tracks, for the fly evaluation (animals/fly.py).
+"""Behavior detection on simulation windows: JAABA classifiers and a speed-threshold walking detector, run on each
+window's real and simulated side. The animal's profile gives the classifiers and the parameters (for flies, see
+evaluation/animals/fly.py).
 
-Copied verbatim (functions and constants only) from notebooks/jaaba_sim.py (merged with jaaba_detect/, commit
-399a31d), which produced the paper's scores in /nrs/branson/AnimalPoseForecasting/jaaba_scores (see the README
-there); the functions that read window files (parse_windows, usable_windows, verify_window_prompts,
-tracklet_contextl) are in evaluation/windows.py, unchanged. jaaba_sim.py itself can't be imported: it imports
-apf.evaluation at the top, which is not in this repository. Keep the two in sync: any change here changes how a
-model's behavior rates compare with the paper models'.
+The functions are those of notebooks/jaaba_sim.py (merged with jaaba_detect/, commit 399a31d), which produced the
+paper's scores in /nrs/branson/AnimalPoseForecasting/jaaba_scores (see the README there), with the fly constants
+turned into parameters; the functions that read window files are in evaluation/simulation_windows.py. Keep the two in
+sync: any change here changes how a model's behavior rates compare with the paper models'.
 
-Each simulation window is scored as its own 1024-frame segment, SCORE_CONTEXTL real frames followed by the 512
-simulated ones, on the real side (all flies real) and on the simulated side (the simulated flies' tracklets
-substituted); only the simulated stretch is kept.
+Each simulation window is scored as its own segment, score_contextl real frames followed by the simulated ones, on the
+real side (all agents real) and on the simulated side (the simulated agents' tracklets substituted); only the simulated
+stretch is kept.
 """
 from __future__ import annotations
 
 import multiprocessing
-import re
 
 import numpy as np
 
-from jaaba_detect import jab_io, jaaba_detect_from_track
+from jaaba_detect import jaaba_detect_from_track
 
-CLASSIFIER_DIR = "/groups/branson/home/bransonk/behavioranalysis/code/MABe2022"
-
-
-# behavior -> the stem every classifier file for it starts with. The 'jaaba_' prefix keeps
-# these behaviors distinct from the 'perframe_*' hidden-state probes, which score the
-# same three behaviors by a completely different route.
-CLASSIFIER_STEM = {
-    'jaaba_chase': 'chase_apt',
-    'jaaba_wingext': 'wingextension_apt',
-    'jaaba_courtship': 'courtship_v2pt3_apt',
-}
-
-
-# Classifier sets, and the files each names in CLASSIFIER_DIR:
-#   'original'            <stem>.classifier.mat                      radius 25
-#   'originalsplit'       <stem>_split.classifier.mat                radius 25, held out
-#   'r<N>'                <stem>_r<N>.classifier.mat                 radius N
-#   'r<N>split'           <stem>_r<N>_split.classifier.mat           radius N, held out
-#   'r<N>nowingtip'       <stem>_r<N>_nowingtip.classifier.mat       radius N, no wing tips
-#   'r<N>nowingtipsplit'  <stem>_r<N>_nowingtip_split.classifier.mat as above, held out
-# "Held out" sets were trained with test1/test2 held out, so only their accuracy on those
-# splits is a held-out measure; the others were trained on every labeled experiment and
-# are the stronger classifiers to score with. "No wing tips" sets were trained without
-# the per-frame features that reference the outer wing tips (APT landmarks 19, 21),
-# which simulated tracks lack; they are pruned with jaaba_detect/prune_apt_landmarks.m.
-#
-# Only N = 5 exists, trained in the JAABA UI; r5nowingtip is the set to score
-# simulations with. Radius 5 is used because a classifier's window features reach 2*r+3
-# frames either side of the frame they score (3 being the widest change-window radius):
-# 53 frames at radius 25, 13 at radius 5. That reach is the span over which a simulated
-# frame's classification also sees the real prompt preceding it, so radius 5 cuts the
-# affected part of a 512-frame simulation from 10.4% to 2.5%, at about the same held-out
-# accuracy as radius 25.
-#
-# Held-out balanced accuracy (chase / wingext / courtship):
-#   r5split            0.859 / 0.938 / 0.981 in the JAABA UI
-#   r5nowingtipsplit   0.863 / 0.915 / 0.962 in the JAABA UI; 0.823 / 0.837 / 0.831 on
-#                      19-keypoint tracks, whose body ellipse has to be rebuilt from
-#                      keypoints
-# The nowingtip sets' social_* features still take the closest landmark on another fly
-# among all 21, wing tips included, so they differ slightly on tracks without wing tips
-# (accuracy moves by at most ~0.02).
-_RADIUS_SET_NAME = re.compile(r"r(?P<radius>\d+)(?P<nowingtip>nowingtip)?(?P<split>split)?")
-
-
-DEFAULT_CLASSIFIER_SET = 'r5nowingtip'
-
-
-def classifier_set(name: str) -> dict:
-    """Paths to one set of exported JAABA classifiers, all in CLASSIFIER_DIR.
-
-    Args:
-        name: 'original', 'originalsplit', or r<N>[nowingtip][split] as listed above,
-            e.g. 'r5nowingtip' to score simulations, or 'r5nowingtipsplit' to measure
-            that set's held-out accuracy.
-
-    Returns:
-        {behavior name: path to .classifier.mat}. The files are not checked for
-        existence.
-
-    Raises:
-        ValueError: if the name is not one of those forms.
-    """
-    if name == 'original':
-        suffix = ''
-    elif name == 'originalsplit':
-        suffix = '_split'
-    else:
-        match = _RADIUS_SET_NAME.fullmatch(name)
-        if match is None:
-            raise ValueError(f"unknown classifier set {name!r}; expected 'original', "
-                             f"'originalsplit' or r<N>[nowingtip][split]")
-        suffix = (f"_r{match['radius']}" + ('_nowingtip' if match['nowingtip'] else '')
-                  + ('_split' if match['split'] else ''))
-    return {behavior: f"{CLASSIFIER_DIR}/{stem}{suffix}.classifier.mat"
-            for behavior, stem in CLASSIFIER_STEM.items()}
-
-
-# Acquisition rate of the FlyBubble rigs, per the dataset datasheet. Not recorded in the
-# APF configs, and needed for every velocity-derived per-frame feature.
-FPS = 150.0
-
-
-# Pixels per mm. The classifiers were trained on pixel tracking, and the raw APT social
-# distance features are still in pixels, so the mm track is scaled back up by this.
-# Tight across the FlyBubble dataset (18.86-19.09); jaaba_detect's validated default.
-# Note flyllm.config.PXPERMM is 19.02, computed as a median arena radius instead.
-PXPERMM = 18.9
-
-
-# The heuristic walking detector, ported from apf.evaluation.detect_walk so it can run on
-# the same window segments the JAABA classifiers do. A fly is walking where the speed of
-# one keypoint exceeds the threshold for a long enough stretch. The threshold is on
-# log speed in pixels per frame, so log 0 means one pixel per frame, and the pixel scale
-# is flyllm.config.PXPERMM (19.02) rather than the 18.9 the classifiers use, since that is
-# what the threshold was chosen with.
-WALK_KEYPOINT = 7
-
-
-WALK_PXPERMM = 19.02
-
-
-WALK_LOG_SPEED_THRESHOLD = 0.0
-
-
-WALK_MIN_BOUT_FRAMES = 20
-
-
-# Guards log(0) where a fly does not move at all between two frames, as in detect_walk.
-WALK_SPEED_EPSILON = 0.00001
-
-
-# Frames of real track before each window's first simulated frame that are included in
-# the segment JAABA scores. It is the same for every model, whatever its prompt length
-# (contextl), so every model's ground-truth numbers are computed from the same real
-# data. JAABA's output depends on the whole scored segment, not only the frames kept --
-# e.g. its 'relative' transform takes percentile bins from it -- so a model-specific
-# segment would make the ground truth model-specific. It must be at least every model's
-# contextl. The frames before a shorter
-# prompt are real, continuous tracking because the cached windows start 512 frames into
-# each stretch the simulation run tiled with windows.
-SCORE_CONTEXTL = 512
-
-
+# Set before a parallel run and inherited by the forked workers
 _SCORING_CLASSIFIER = None
-
-
 _SCORING_PXPERMM = None
-
-
 _SCORING_FPS = None
+_WINDOW_TRACK = None
+_WINDOW_LIST = None
+_WINDOW_SCORE_CONTEXTL = None
+_WINDOW_SIMULATED = None
 
 
 def window_segment(gt_array: np.ndarray, window: dict, score_contextl: int,
@@ -173,8 +49,8 @@ def window_segment(gt_array: np.ndarray, window: dict, score_contextl: int,
     Args:
         gt_array: (n_agents, n_frames, 2, n_keypoints) float mm ground-truth keypoints.
         window: one entry from parse_windows().
-        score_contextl: real frames before the first simulated frame (SCORE_CONTEXTL);
-            at least the model's prompt length contextl.
+        score_contextl: real frames before the first simulated frame; at least the
+            model's prompt length contextl.
         tracklets: (len(window['agents']), contextl + sim_len, 2, n_keypoints), one
             tracklet per simulated agent (real prompt, then predictions), or None to build
             the ground-truth counterpart of the same segment.
@@ -198,19 +74,6 @@ def window_segment(gt_array: np.ndarray, window: dict, score_contextl: int,
     return segment
 
 
-# Set before a parallel window run and inherited by forked workers, as for the blocks.
-_WINDOW_TRACK = None
-
-
-_WINDOW_LIST = None
-
-
-_WINDOW_SCORE_CONTEXTL = None
-
-
-_WINDOW_SIMULATED = None
-
-
 def _score_one_window(index: int) -> tuple:
     """Score one cached window in a worker process; returns per-tracklet results."""
     window = _WINDOW_LIST[index]
@@ -224,18 +87,16 @@ def _score_one_window(index: int) -> tuple:
 
 
 def score_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int,
-                  classifier, *, simulated: bool, pxpermm: float = PXPERMM,
-                  fps: float = FPS, n_workers: int = 1) -> dict:
+                  classifier, *, simulated: bool, pxpermm: float, fps: float, n_workers: int = 1) -> dict:
     """Score one classifier over every cached window, ground truth or simulated.
 
     Each window is scored as its own trajectory: score_contextl frames of real history
-    followed by the simulated stretch, score_contextl + sim_len frames (512 + 512 for
-    every model). For the simulated side, the simulated agents' tracklets fill the end
-    of that trajectory; for a model whose prompt is shorter than score_contextl
-    ('short', 64 frames) the frames before its prompt stay real. Scoring each window on
-    its own is what keeps the trajectory continuous -- the windows tile at stride sim_len
-    and each was simulated independently from its own real starting state, so a track
-    with all of them spliced in jumps at every window boundary.
+    followed by the simulated stretch, score_contextl + sim_len frames. For the simulated
+    side, the simulated agents' tracklets fill the end of that trajectory; for a model whose
+    prompt is shorter than score_contextl the frames before its prompt stay real. Scoring
+    each window on its own is what keeps the trajectory continuous -- the windows tile at
+    stride sim_len and each was simulated independently from its own real starting state, so
+    a track with all of them spliced in jumps at every window boundary.
 
     Only the simulated stretch is recorded; the frames before it are context for the
     window features, not results. Ground truth is scored over identical segments so the
@@ -251,10 +112,10 @@ def score_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int
     Args:
         gt_array: (n_agents, n_frames, 2, n_keypoints) float mm ground-truth keypoints.
         windows: entries from parse_windows() that fit inside the track.
-        score_contextl: real frames before each first simulated frame (SCORE_CONTEXTL).
+        score_contextl: real frames before each first simulated frame.
         classifier: a loaded jab_io.Classifier.
         simulated: True to substitute the cached predictions, False for ground truth.
-        pxpermm: pixels per mm for the APT social distance features.
+        pxpermm: pixels per mm the classifiers were trained at (the track is in mm).
         fps: acquisition frame rate.
         n_workers: processes to score windows with; windows are independent.
 
@@ -335,13 +196,15 @@ def long_runs(mask: np.ndarray, min_frames: int) -> np.ndarray:
     return kept
 
 
-def walking_from_segment(segment: np.ndarray, pxpermm: float = WALK_PXPERMM) -> np.ndarray:
+def walking_from_segment(segment: np.ndarray, keypoint: int, pxpermm: float,
+                         log_speed_threshold: float, min_bout_frames: int,
+                         speed_epsilon: float = 1e-5) -> np.ndarray:
     """Label walking frames in one window segment, as apf.evaluation.detect_walk does.
 
-    A fly is walking where the speed of keypoint WALK_KEYPOINT stays above
-    WALK_LOG_SPEED_THRESHOLD, in log pixels per frame, for more than WALK_MIN_BOUT_FRAMES
-    consecutive frames. Speed is that keypoint's frame-to-frame displacement; the first
-    frame of the segment has no predecessor and so is never walking.
+    An agent is walking where the speed of `keypoint` stays above log_speed_threshold, in
+    log pixels per frame, for more than min_bout_frames consecutive frames (speed_epsilon
+    guards log(0) where it doesn't move at all). Speed is that keypoint's frame-to-frame
+    displacement; the first frame of the segment has no predecessor and so is never walking.
 
     The rule is applied to the whole segment, so a bout that begins in the real context
     carries into the simulated stretch. A bout still running at the last frame is cut
@@ -351,21 +214,24 @@ def walking_from_segment(segment: np.ndarray, pxpermm: float = WALK_PXPERMM) -> 
     Args:
         segment: (n_agents, n_frames, 2, n_keypoints) float mm keypoints, as built by
             window_segment().
+        keypoint: the keypoint whose speed is thresholded.
         pxpermm: pixels per mm, converting the mm track to the detector's units.
+        log_speed_threshold: log speed in pixels per frame (0: one pixel per frame).
+        min_bout_frames: a bout is kept when it is strictly longer than this.
 
     Returns:
         (n_agents, n_frames) bool, True where that agent is walking.
     """
-    positions = segment[:, :, :, WALK_KEYPOINT] * pxpermm    # (n_agents, n_frames, 2) px
+    positions = segment[:, :, :, keypoint] * pxpermm    # (n_agents, n_frames, 2) px
     speed = np.zeros(segment.shape[:2])                      # (n_agents, n_frames) px/frame
     speed[:, 1:] = np.linalg.norm(np.diff(positions, axis=1), axis=2)
     with np.errstate(invalid='ignore'):   # missing keypoints give NaN, which is not fast
-        fast = np.log(np.abs(speed) + WALK_SPEED_EPSILON) > WALK_LOG_SPEED_THRESHOLD
-    return long_runs(fast, WALK_MIN_BOUT_FRAMES)
+        fast = np.log(np.abs(speed) + speed_epsilon) > log_speed_threshold
+    return long_runs(fast, min_bout_frames)
 
 
 def walk_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int, *,
-                 simulated: bool, pxpermm: float = WALK_PXPERMM) -> dict:
+                 simulated: bool, **detector) -> dict:
     """Run the walking detector over every cached window, ground truth or simulated.
 
     Mirrors score_windows: each window is handled as its own segment, score_contextl real
@@ -376,9 +242,10 @@ def walk_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int,
     Args:
         gt_array: (n_agents, n_frames, 2, n_keypoints) float mm ground-truth keypoints.
         windows: entries from parse_windows() that fit inside the track.
-        score_contextl: real frames before each first simulated frame (SCORE_CONTEXTL).
+        score_contextl: real frames before each first simulated frame.
         simulated: True to substitute the cached predictions, False for ground truth.
-        pxpermm: pixels per mm for the walking detector.
+        detector: walking_from_segment's keypoint, pxpermm, log_speed_threshold and
+            min_bout_frames.
 
     Returns:
         dict with (n_agents, n_frames) arrays 'behavior' (1.0 where walking, else 0.0) and
@@ -390,9 +257,9 @@ def walk_windows(gt_array: np.ndarray, windows: list[dict], score_contextl: int,
     for window in windows:
         tracklets = np.load(window['path']) if simulated else None
         segment = window_segment(gt_array, window, score_contextl, tracklets)
-        walking = walking_from_segment(segment, pxpermm=pxpermm)
+        walking = walking_from_segment(segment, **detector)
         start = window['start_frame']
         stop = start + window['sim_len']
         behavior[:, start:stop] = walking[:, score_contextl:]
-        scored[:, start:stop] = ~np.isnan(segment[:, score_contextl:, 0, WALK_KEYPOINT])
+        scored[:, start:stop] = ~np.isnan(segment[:, score_contextl:, 0, detector['keypoint']])
     return {'behavior': behavior, 'scored': scored}

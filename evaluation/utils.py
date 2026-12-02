@@ -1,4 +1,4 @@
-"""Small file helpers. The writers write to a temporary file and rename it, so a job killed while writing never
+"""Small helpers. The file writers write to a temporary file and rename it, so a job killed while writing never
 leaves a partly written file behind (a resumed run would otherwise read it as finished)."""
 import json
 import os
@@ -30,3 +30,12 @@ def save_npz(path, **arrays):
     np.savez_compressed(tmp, **arrays)
     os.chmod(tmp, 0o644)
     os.replace(tmp, path)
+
+
+def n_cpus():
+    """The CPUs this process may use: an LSF job's slots ($LSB_DJOB_NUMPROC), a Slurm job's CPUs
+    ($SLURM_CPUS_PER_TASK), or else the CPUs this process is allowed to run on."""
+    for name in ['LSB_DJOB_NUMPROC', 'SLURM_CPUS_PER_TASK']:
+        if os.environ.get(name):
+            return max(1, int(os.environ[name]))
+    return max(1, len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count() or 1)

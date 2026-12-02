@@ -105,13 +105,20 @@ def parse_windows(sim_dir: str) -> list[dict]:
     return windows
 
 
-def usable_windows(windows: list[dict], n_agents: int, n_frames: int, context_frames: int) -> list[dict]:
-    """The windows whose agents exist in a track of n_agents x n_frames, and whose context_frames real frames
-    before the first simulated frame and whose simulated stretch lie inside it, in their original order."""
-    return [w for w in windows
-            if max(w['agents']) < n_agents
-            and w['start_frame'] - context_frames >= 0
-            and w['start_frame'] + w['sim_len'] <= n_frames]
+def check_windows_fit(windows: list[dict], n_agents: int, n_frames: int, context_frames: int) -> None:
+    """Checks that every window's agents exist in a track of n_agents x n_frames, and that its context_frames real
+    frames before the first simulated frame and its simulated stretch lie inside it.
+
+    Windows chosen by enumerate_windows on the same data always fit (each starts first_sim_frame frames into a
+    stretch of the track), so a window that doesn't means the simulations are of other data, e.g. a --sim_dir
+    simulated on another file.
+    """
+    for w in windows:
+        if not (max(w['agents']) < n_agents and w['start_frame'] - context_frames >= 0
+                and w['start_frame'] + w['sim_len'] <= n_frames):
+            raise ValueError(f"{w['path']} does not fit the track ({n_agents} agents x {n_frames} frames, "
+                             f"{context_frames} real frames needed before the simulation); the simulations are "
+                             f"not of this data")
 
 
 def verify_window_prompts(gt_array: np.ndarray, windows: list[dict], contextl: int) -> int:
@@ -122,7 +129,7 @@ def verify_window_prompts(gt_array: np.ndarray, windows: list[dict], contextl: i
 
     Args:
         gt_array: (n_agents, n_frames, d, n_keypoints) real track.
-        windows: from parse_windows(), already filtered by usable_windows().
+        windows: from parse_windows(), checked with check_windows_fit().
         contextl: prompt length in frames.
 
     Returns:
@@ -138,11 +145,6 @@ def verify_window_prompts(gt_array: np.ndarray, windows: list[dict], contextl: i
     return len(windows)
 
 
-def tracklet_contextl(window: dict) -> int:
-    """The prompt length (the model's contextl) of a window, from its file."""
-    return int(np.load(window['path'], mmap_mode='r').shape[1]) - window['sim_len']
-
-
 def window_sim_frame(windows: list[dict], n_agents: int, n_frames: int) -> np.ndarray:
     """(n_agents, n_frames) float32: k at the k-th simulated frame of a window (1-based), 0 where not simulated."""
     sim_frame = np.zeros((n_agents, n_frames), dtype=np.float32)
@@ -154,7 +156,8 @@ def window_sim_frame(windows: list[dict], n_agents: int, n_frames: int) -> np.nd
 
 def checked_windows(sim_dir: str, track_array: np.ndarray, context_frames: int = 0,
                     max_windows: int | None = None) -> tuple[list[dict], int]:
-    """The windows of sim_dir that fit the track, with their prompts verified against it, and the prompt length.
+    """The windows of sim_dir, checked to fit the track and with their prompts verified against it, and the prompt
+    length.
 
     context_frames: real frames needed before each window's first simulated frame, beyond the prompt (e.g. for
     behavior classifiers that score a longer segment).
@@ -162,12 +165,11 @@ def checked_windows(sim_dir: str, track_array: np.ndarray, context_frames: int =
     windows = parse_windows(sim_dir)
     if not windows:
         raise RuntimeError(f"No simulation windows in {sim_dir}")
-    contextl = tracklet_contextl(windows[0])
-    n_agents, n_frames = track_array.shape[:2]
-    usable = usable_windows(windows, n_agents, n_frames, max(contextl, context_frames))
     if max_windows:
-        usable = usable[:max_windows]
-    verify_window_prompts(track_array, usable, contextl)
-    print(f"{len(usable)} of {len(windows)} windows usable, prompts ({contextl} frames) match the test track",
-          flush=True)
-    return usable, contextl
+        windows = windows[:max_windows]
+    # each file holds the prompt (the model's contextl frames) followed by the simulated frames
+    contextl = int(np.load(windows[0]['path'], mmap_mode='r').shape[1]) - windows[0]['sim_len']
+    check_windows_fit(windows, *track_array.shape[:2], max(contextl, context_frames))
+    verify_window_prompts(track_array, windows, contextl)
+    print(f"{len(windows)} windows, prompts ({contextl} frames) match the test track", flush=True)
+    return windows, contextl
