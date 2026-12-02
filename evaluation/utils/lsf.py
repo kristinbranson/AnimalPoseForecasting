@@ -2,6 +2,8 @@
 running `python -m evaluation.scripts.evaluate stage NAME RUN_DIR`, which waits for the jobs of the stages it needs.
 Used by evaluation/scripts/evaluate.py (unless --local).
 
+TODO: Once we merge with adam2 this should be deleted and we import from there.
+
 Imports nothing heavy, so it can be imported before numpy and torch (limit_threads_to_lsf_slots must run before
 they are imported).
 """

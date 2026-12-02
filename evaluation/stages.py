@@ -1,6 +1,7 @@
 """The evaluation of a trained model on held-out test data: how well it simulates, and what its hidden states encode.
 The protocol is that of the paper (Eyjolfsdottir & Branson, arXiv 2607.19548). This module knows nothing about where
-the stages run: evaluation/scripts/evaluate.py submits them to LSF (evaluation/lsf.py), or runs them on this machine.
+the stages run: evaluation/scripts/evaluate.py submits them to LSF (evaluation/utils/lsf.py), or runs them on this
+machine.
 
 A run is a directory with run.json (the model, the data and the settings) and the stages' outputs. Results go to
 OUT_ROOT/<config name>_<model name>/, the large hidden-state caches to CACHE_ROOT/<same name>/.
@@ -19,14 +20,14 @@ detected, the probe categories, the video) come from the animal's profile, for n
 Stages:
     simulate      GPU. Open-loop simulation on the test data: windows of sim_len simulated frames, every `stride`
                   frames, each prompted with the model's context length of real frames, simulating every agent present
-                  (evaluation/simulation_windows.py); one .npy per window in sim/. Can be split into shards (e.g. an
-                  LSF array job). Skipped with an external sim_dir, which reuses existing windows.
+                  (evaluation/utils/simulation_windows.py); one .npy per window in sim/. Can be split into shards
+                  (e.g. an LSF array job). Skipped with an external sim_dir, which reuses existing windows.
     cache_train   GPU. Hidden states of layer probe_layer at every frame of the probes' training data
     cache_test    (evaluation/cache_hidden.py: causal mask, the model's dataset_params), and of their test data.
     probes        GPU. A linear probe per labeled category, trained on the training data's hidden states and scored
                   on each test data's (evaluation/probes.py); MCC, F1, balanced accuracy, AP.
     behaviors     CPU. The profile's behavior detectors on every window, on the real and the simulated side
-                  (evaluation/behaviors.py).
+                  (evaluation/jaaba_detect.py).
     realism       GPU. Feature distributions (histograms; Wasserstein distance / support, and KL) and the accuracy of
                   a real-vs-simulated discriminator (evaluation/realism.py), on the first frames_chunk_for_eval
                   simulated frames and on all of them.
@@ -47,13 +48,13 @@ import numpy as np
 import torch
 
 from apf.simulation import simulate
-from evaluation import loading
 from evaluation.animals import fly
 from evaluation.cache_hidden import cache_hidden_states, is_complete, layer_tag
-from evaluation.probes import ACTION_GROUPS, train_and_score
+from evaluation.probes import train_and_score
 from evaluation.realism import classify_real_fake, feature_distributions
-from evaluation.simulation_windows import checked_windows, enumerate_windows, window_sim_frame
-from evaluation.utils import n_cpus, read_json, save_npz, write_json
+from evaluation.utils import loading
+from evaluation.utils.simulation_windows import checked_windows, enumerate_windows, window_sim_frame
+from evaluation.utils.utils import n_cpus, read_json, save_npz, write_json
 
 # The animal profile. For now there is only the flies'.
 PROFILE = fly
@@ -247,12 +248,6 @@ def comparison_frames(run, sim_frame):
     return frames, coverage
 
 
-def windows_for(run, track_array):
-    """The run's simulated windows that fit the test track, prompts verified, and the prompt length."""
-    return checked_windows(run.sim_dir, track_array, getattr(run.profile, 'BEHAVIOR_CONTEXT_FRAMES', 0),
-                           run.info.get('max_windows'))
-
-
 # ---------------------------------------------------------------------------
 # Simulation
 # ---------------------------------------------------------------------------
@@ -340,7 +335,7 @@ def probe_results_paths(run):
 def stage_probes(run):
     s = run.settings
     config = run.config()
-    group_map = {'selected': s['probe_categories']} if s['probe_categories'] else ACTION_GROUPS
+    group_map = {'selected': s['probe_categories']} if s['probe_categories'] else run.profile.ACTION_GROUPS
     train_cache = cache_subdir(run, run.cache_paths('cache_train', config)[0])
     test_caches = [cache_subdir(run, p) for p in run.cache_paths('cache_test', config)]
     train_and_score(train_cache, test_caches, run.path('probes'), group_map, layers=[str(s['probe_layer'])],
@@ -358,7 +353,8 @@ def stage_behaviors(run):
     t0 = time.time()
     track = load_test_track(run, config)['track']
     print(f"test track {track.shape} loaded in {time.time() - t0:.0f}s", flush=True)
-    windows, _ = windows_for(run, track)
+    windows, _ = checked_windows(run.sim_dir, track, run.profile.BEHAVIOR_CONTEXT_FRAMES,
+                                 run.info.get('max_windows'))
     out_dir = run.path('behaviors')
     os.makedirs(out_dir, exist_ok=True)
     arrays = {'sim_frame': window_sim_frame(windows, *track.shape[:2])}
@@ -391,7 +387,8 @@ def stage_realism(run):
     t0 = time.time()
     test = load_test_track(run, config)
     print(f"test track {test['track'].shape} loaded in {time.time() - t0:.0f}s", flush=True)
-    windows, contextl = windows_for(run, test['track'])
+    windows, contextl = checked_windows(run.sim_dir, test['track'], run.profile.BEHAVIOR_CONTEXT_FRAMES,
+                                        run.info.get('max_windows'))
     names, gt, sim, sim_frame = run.profile.features(test, windows, contextl)
     frames, coverage = comparison_frames(run, sim_frame)
     print(f"comparison frames: { {k: int(v.sum()) for k, v in frames.items()} }, coverage of the shared frames "

@@ -9,7 +9,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from evaluation import cache_hidden, realism, simulation_windows, utils  # noqa: E402
+from evaluation import cache_hidden, realism  # noqa: E402
+from evaluation.utils import simulation_windows, utils  # noqa: E402
 from evaluation.cache_hidden import hidden_last, prepare_store, window_rows  # noqa: E402
 from evaluation.scripts import apply_probes, train_probes  # noqa: E402
 from evaluation.stages import SETTINGS, data_suffix  # noqa: E402

@@ -26,8 +26,8 @@ import torch
 from numpy.lib.format import open_memmap
 from numpy.lib.stride_tricks import sliding_window_view
 
-from evaluation import loading
-from evaluation.utils import read_json, write_json
+from evaluation.utils import loading
+from evaluation.utils.utils import read_json, write_json
 
 
 # ---------------------------------------------------------------------------
@@ -298,6 +298,9 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
         if max_rows is not None and max_rows < len(frames):
             keep = np.unique(np.linspace(0, len(frames) - 1, max_rows).astype(int))  # spread over all flies
             agents, frames = agents[keep], frames[keep]
+        # The behavior labels of every row are stored with the hidden states (labels.npy, one column per category,
+        # named in meta.json), because only here is the data file loaded: probes.py then needs only the cache, not
+        # the data and the dataset code, and its training and test rows line up with the labels by construction
         categories = unique_categories(data['categories'])
         labels = row_labels(data, agents, frames)
         del data

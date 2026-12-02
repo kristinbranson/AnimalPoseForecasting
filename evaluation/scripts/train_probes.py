@@ -14,13 +14,14 @@ import sys
 # Set up before numpy and torch are imported: this repository on the path when the script is run by its file name,
 # and, in an LSF job, numpy's and torch's thread counts limited to the job's slots (they read them when imported)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from evaluation.lsf import limit_threads_to_lsf_slots  # noqa: E402
+from evaluation.utils.lsf import limit_threads_to_lsf_slots  # noqa: E402
 
 limit_threads_to_lsf_slots()
 
 import argparse  # noqa: E402
 
-from evaluation.probes import ACTION_GROUPS, train_and_score  # noqa: E402
+from evaluation.animals.fly import ACTION_GROUPS  # noqa: E402
+from evaluation.probes import train_and_score  # noqa: E402
 
 
 def main(argv=None):
@@ -33,7 +34,7 @@ def main(argv=None):
     p.add_argument('--layers', nargs='+', default=None,
                    help="layer names, e.g. 4 9 or a derived layer such as 4.5 (default: every layer in all caches)")
     p.add_argument('--groups', nargs='+', default=None, choices=list(ACTION_GROUPS),
-                   help="groups of probe categories (probes.ACTION_GROUPS) to train (default: all of them)")
+                   help="groups of probe categories (animals/fly.py ACTION_GROUPS) to train (default: all of them)")
     p.add_argument('--categories', nargs='+', default=None,
                    help="train these categories instead of --groups, reported as one group named 'selected'")
     p.add_argument('--lr', type=float, default=1e-4)

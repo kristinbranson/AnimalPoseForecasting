@@ -145,6 +145,51 @@ def verify_window_prompts(gt_array: np.ndarray, windows: list[dict], contextl: i
     return len(windows)
 
 
+def window_segment(gt_array: np.ndarray, window: dict, score_contextl: int,
+                   tracklets: np.ndarray | None) -> np.ndarray:
+    """Assemble the keypoint track for one cached simulation window.
+
+    The segment runs from score_contextl frames before the simulation starts to the end
+    of the simulated stretch. Every agent is taken from the ground truth; when tracklets
+    are given, they replace the simulated agents over the segment's last
+    contextl + sim_len frames, i.e. the whole segment when the model's prompt is
+    score_contextl long. Each cached tracklet holds the real prompt in its leading
+    contextl frames -- checked against the ground truth by verify_window_prompts -- so
+    the segment is continuous across the real-to-tracklet and prompt-to-simulation joins.
+
+    Scoring this segment on its own, rather than scoring a track with every window
+    spliced in, is what avoids the discontinuity between neighbouring windows: the
+    windows tile at stride sim_len, and each was simulated independently from its own
+    real starting state, so a spliced track jumps at every window boundary.
+
+    Args:
+        gt_array: (n_agents, n_frames, 2, n_keypoints) float mm ground-truth keypoints.
+        window: one entry from parse_windows().
+        score_contextl: real frames before the first simulated frame; at least the
+            model's prompt length contextl.
+        tracklets: (len(window['agents']), contextl + sim_len, 2, n_keypoints), one
+            tracklet per simulated agent (real prompt, then predictions), or None to build
+            the ground-truth counterpart of the same segment.
+
+    Returns:
+        (n_agents, score_contextl + sim_len, 2, n_keypoints) float mm keypoints.
+
+    Raises:
+        ValueError: if the tracklets are longer than the segment.
+    """
+    start = window['start_frame'] - score_contextl
+    stop = window['start_frame'] + window['sim_len']
+    segment = gt_array[:, start:stop].astype(float, copy=True)
+    if tracklets is not None:
+        tracklet_len = tracklets.shape[1]   # contextl + sim_len
+        if tracklet_len > segment.shape[1]:
+            raise ValueError(f"{window['path']}: tracklets hold {tracklet_len} frames, "
+                             f"more than the {segment.shape[1]}-frame scored segment; "
+                             f"score_contextl must be at least the prompt length")
+        segment[window['agents'], -tracklet_len:] = tracklets
+    return segment
+
+
 def window_sim_frame(windows: list[dict], n_agents: int, n_frames: int) -> np.ndarray:
     """(n_agents, n_frames) float32: k at the k-th simulated frame of a window (1-based), 0 where not simulated."""
     sim_frame = np.zeros((n_agents, n_frames), dtype=np.float32)

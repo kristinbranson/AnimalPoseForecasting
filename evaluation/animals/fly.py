@@ -5,7 +5,8 @@ arXiv 2607.19548): everything fly-specific that evaluation/stages.py uses (see t
 - Probes: the 11 categories of the paper's probe table.
 - Features: the 29 pose features of flyllm.config.posenames and their velocities.
 - Behaviors: JAABA chase, wing extension and courtship (classifier set r5nowingtip) and a walking detector, scored
-  on each window's real and simulated side as notebooks/jaaba_sim.py did for the paper (evaluation/behaviors.py).
+  on each window's real and simulated side as notebooks/jaaba_sim.py did for the paper (evaluation/jaaba_detect.py,
+  flyllm/heuristic_behaviors.py).
 - Video: the 11 test2 windows of the paper's sample videos (evaluation/video.py), drawn by flyllm.plotting.plot_frame.
 """
 import copy
@@ -14,11 +15,42 @@ import re
 import numpy as np
 
 from apf.dataset import Data, Velocity
-from evaluation import behaviors, video
+from evaluation import jaaba_detect, video
+from evaluation.utils.simulation_windows import window_segment
 from experiments.flyllm import Pose, load_data
 from flyllm.config import ARENA_RADIUS_MM, featangle, featrelative, keypointnames, posenames
+from flyllm.heuristic_behaviors import WALK_KEYPOINT, detect_walking
 from flyllm.plotting import plot_frame
 from jaaba_detect import jab_io
+
+# Groups of probe categories (evaluation/scripts/train_probes.py --groups); the probes of every category are trained
+# when SETTINGS has no 'probe_categories'
+ACTION_GROUPS = {
+    'fly_type': [
+        'control', 'BDP_sexseparated', 'Control_RGB', '71G01', 'male71G01_femaleBDP', '65F12', '91B01',
+        'BlindControl', 'aIPgpublished3_newstim', 'pC1dpublished1_newstim', 'aIPgBlind_newstim',
+    ],
+    'stim_control': [
+        'BlindControl_offvson', 'BlindControl_offvsstrong', 'BlindControl_offvsweak', 'BlindControl_weakvsstrong',
+        'BlindControl_firstvslast_strong', 'Control_RGB_offvson', 'Control_RGB_offvsstrong',
+        'Control_RGB_offvsweak', 'Control_RGB_weakvsstrong', 'Control_RGB_firstvslast_strong',
+    ],
+    'stim_aggression': [
+        'aIPgBlind_newstim_offvson', 'aIPgBlind_newstim_offvsstrong', 'aIPgBlind_newstim_offvsweak',
+        'aIPgBlind_newstim_weakvsstrong', 'aIPgBlind_newstim_firstvslast_strong',
+        'aIPgpublished3_newstim_offvson', 'aIPgpublished3_newstim_offvsstrong',
+        'aIPgpublished3_newstim_offvsweak', 'aIPgpublished3_newstim_weakvsstrong',
+        'aIPgpublished3_newstim_firstvslast_strong', 'pC1dpublished1_newstim_offvson',
+        'pC1dpublished1_newstim_offvsstrong', 'pC1dpublished1_newstim_offvsweak',
+        'pC1dpublished1_newstim_weakvsstrong', 'pC1dpublished1_newstim_firstvslast_strong',
+    ],
+    'line_cat': ['courtship', 'control_', 'blind', 'aIPg', 'aggression', 'GMR71G01', 'sexseparated'],
+    'female': ['female'],
+    'manual': [
+        'perframe_aggression', 'perframe_chase', 'perframe_courtship', 'perframe_highfence2', 'perframe_wingext',
+        'perframe_wingflick',
+    ],
+}
 
 # The 11 categories of the paper's probe table
 PAPER_PROBE_CATEGORIES = [
@@ -42,7 +74,7 @@ LOG_FEATURES = ['velocity']
 BEHAVIORS = ['walking', 'jaaba_chase', 'jaaba_wingext', 'jaaba_courtship']
 
 # ---------------------------------------------------------------------------
-# Behaviors (evaluation/behaviors.py)
+# Behaviors (evaluation/jaaba_detect.py)
 # ---------------------------------------------------------------------------
 
 CLASSIFIER_DIR = "/groups/branson/home/bransonk/behavioranalysis/code/MABe2022"
@@ -128,20 +160,6 @@ FPS = 150.0
 # Tight across the FlyBubble dataset (18.86-19.09); jaaba_detect's validated default.
 # Note flyllm.config.PXPERMM is 19.02, computed as a median arena radius instead.
 PXPERMM = 18.9
-
-# The heuristic walking detector, ported from apf.evaluation.detect_walk so it can run on
-# the same window segments the JAABA classifiers do. A fly is walking where the speed of
-# one keypoint exceeds the threshold for a long enough stretch. The threshold is on
-# log speed in pixels per frame, so log 0 means one pixel per frame, and the pixel scale
-# is flyllm.config.PXPERMM (19.02) rather than the 18.9 the classifiers use, since that is
-# what the threshold was chosen with.
-WALK_KEYPOINT = 7
-WALK_PXPERMM = 19.02
-WALK_LOG_SPEED_THRESHOLD = 0.0
-WALK_MIN_BOUT_FRAMES = 20
-
-# Guards log(0) where a fly does not move at all between two frames, as in detect_walk.
-WALK_SPEED_EPSILON = 0.00001
 
 # Frames of real track before each window's first simulated frame that are included in the
 # segment JAABA scores. It is the same for every model, whatever its prompt length
@@ -229,12 +247,43 @@ def score_behavior(behavior, track, windows, simulated, settings, n_workers):
     """JAABA classifier scores or walking of every window's 1024-frame segment (512 real + 512 simulated frames),
     on the real side (simulated=False) or with the simulated flies substituted (simulated=True)."""
     if behavior == 'walking':
-        return behaviors.walk_windows(track, windows, SCORE_CONTEXTL, simulated=simulated, keypoint=WALK_KEYPOINT,
-                                      pxpermm=WALK_PXPERMM, log_speed_threshold=WALK_LOG_SPEED_THRESHOLD,
-                                      min_bout_frames=WALK_MIN_BOUT_FRAMES, speed_epsilon=WALK_SPEED_EPSILON)
+        return walk_windows(track, windows, SCORE_CONTEXTL, simulated=simulated)
     classifier = jab_io.load_classifier(classifier_set(settings['classifier_set'])[behavior])
-    return behaviors.score_windows(track, windows, SCORE_CONTEXTL, classifier, simulated=simulated, pxpermm=PXPERMM,
+    return jaaba_detect.score_windows(track, windows, SCORE_CONTEXTL, classifier, simulated=simulated, pxpermm=PXPERMM,
                                    fps=FPS, n_workers=n_workers)
+
+
+def walk_windows(gt_array, windows, score_contextl, simulated):
+    """Run the walking detector (flyllm.heuristic_behaviors.detect_walking) over every cached window, ground truth
+    or simulated.
+
+    Mirrors jaaba_detect.score_windows: each window is handled as its own segment, score_contextl real
+    frames followed by the simulated stretch, and only the simulated stretch is recorded.
+    Scoring walking here rather than over the whole track keeps it on exactly the frames
+    the JAABA classifiers scored, so the two can be put in one table.
+
+    Args:
+        gt_array: (n_agents, n_frames, 2, n_keypoints) float mm ground-truth keypoints.
+        windows: entries from parse_windows() that fit inside the track.
+        score_contextl: real frames before each first simulated frame.
+        simulated: True to substitute the cached predictions, False for ground truth.
+
+    Returns:
+        dict with (n_agents, n_frames) arrays 'behavior' (1.0 where walking, else 0.0) and
+        'scored' (bool, True where the agent has a tracked keypoint in a window).
+    """
+    n_agents, n_frames = gt_array.shape[:2]
+    behavior = np.zeros((n_agents, n_frames), dtype=np.float32)
+    scored = np.zeros((n_agents, n_frames), dtype=bool)
+    for window in windows:
+        tracklets = np.load(window['path']) if simulated else None
+        segment = window_segment(gt_array, window, score_contextl, tracklets)
+        walking = detect_walking(segment)
+        start = window['start_frame']
+        stop = start + window['sim_len']
+        behavior[:, start:stop] = walking[:, score_contextl:]
+        scored[:, start:stop] = ~np.isnan(segment[:, score_contextl:, 0, WALK_KEYPOINT])
+    return {'behavior': behavior, 'scored': scored}
 
 
 def make_video(track, sim_dir, out_path, n_workers):

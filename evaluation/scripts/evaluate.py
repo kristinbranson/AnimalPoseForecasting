@@ -1,7 +1,7 @@
 """Evaluate a trained model on held-out test data: how well it simulates, and what its hidden states encode
 (evaluation/stages.py describes the stages and the data options).
 
-On the Janelia cluster, every unfinished stage as an LSF job (evaluation/lsf.py), then exits:
+On the Janelia cluster, every unfinished stage as an LSF job (evaluation/utils/lsf.py), then exits:
     python -m evaluation.scripts.evaluate CONFIG MODEL
     python -m evaluation.scripts.evaluate CONFIG MODEL --status            # what is done, queued, running or failed
     python -m evaluation.scripts.evaluate CONFIG MODEL --dry_run           # prints the bsub commands only
@@ -28,7 +28,7 @@ import sys
 # name; in an LSF job, numpy's and torch's thread counts limited to the job's slots; and no progress bar per simulated
 # window (they read these settings when imported)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from evaluation import lsf  # noqa: E402
+from evaluation.utils import lsf  # noqa: E402
 
 lsf.limit_threads_to_lsf_slots()
 os.environ.setdefault('TQDM_DISABLE', '1')

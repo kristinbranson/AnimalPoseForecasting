@@ -18,7 +18,7 @@ import sys
 # Set up before numpy and torch are imported: this repository on the path when the script is run by its file name,
 # and, in an LSF job, numpy's and torch's thread counts limited to the job's slots (they read them when imported)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
-from evaluation.lsf import limit_threads_to_lsf_slots  # noqa: E402
+from evaluation.utils.lsf import limit_threads_to_lsf_slots  # noqa: E402
 
 limit_threads_to_lsf_slots()
 

@@ -12,8 +12,8 @@ min_epochs=5, max_epochs=100): per behavior class, a linear classifier with a si
     each epoch: shuffle both sides and step through n_min of each, half a batch of each per step
     epochs: max_epochs, or for 2*n_min > 100000: 25000 // (n_min // half batch), clipped to [min_epochs, max_epochs]
 Test scores: F1, balanced accuracy and MCC at threshold 0.5 (plus average precision); group scores average them over
-the classes of each group of a group map ({group: classes}, e.g. ACTION_GROUPS for the flies, or one group named
-'selected' of chosen categories).
+the classes of each group of a group map ({group: classes}, e.g. ACTION_GROUPS in evaluation/animals/fly.py, or one
+group named 'selected' of chosen categories).
 
 To be fast, all classes are trained together: each step gathers every active class's batch, and the gradients and
 Adam updates are computed per class (independent probes, each with its own Adam step count, as if trained
@@ -47,35 +47,7 @@ from sklearn.metrics import average_precision_score
 
 from evaluation.cache_hidden import (cache_layers, check_complete, iter_blocks, layer_array, layer_tag, read_meta,
                                      read_rows)
-from evaluation.utils import read_json, write_json
-
-ACTION_GROUPS = {
-    'fly_type': [
-        'control', 'BDP_sexseparated', 'Control_RGB', '71G01', 'male71G01_femaleBDP', '65F12', '91B01',
-        'BlindControl', 'aIPgpublished3_newstim', 'pC1dpublished1_newstim', 'aIPgBlind_newstim',
-    ],
-    'stim_control': [
-        'BlindControl_offvson', 'BlindControl_offvsstrong', 'BlindControl_offvsweak', 'BlindControl_weakvsstrong',
-        'BlindControl_firstvslast_strong', 'Control_RGB_offvson', 'Control_RGB_offvsstrong',
-        'Control_RGB_offvsweak', 'Control_RGB_weakvsstrong', 'Control_RGB_firstvslast_strong',
-    ],
-    'stim_aggression': [
-        'aIPgBlind_newstim_offvson', 'aIPgBlind_newstim_offvsstrong', 'aIPgBlind_newstim_offvsweak',
-        'aIPgBlind_newstim_weakvsstrong', 'aIPgBlind_newstim_firstvslast_strong',
-        'aIPgpublished3_newstim_offvson', 'aIPgpublished3_newstim_offvsstrong',
-        'aIPgpublished3_newstim_offvsweak', 'aIPgpublished3_newstim_weakvsstrong',
-        'aIPgpublished3_newstim_firstvslast_strong', 'pC1dpublished1_newstim_offvson',
-        'pC1dpublished1_newstim_offvsstrong', 'pC1dpublished1_newstim_offvsweak',
-        'pC1dpublished1_newstim_weakvsstrong', 'pC1dpublished1_newstim_firstvslast_strong',
-    ],
-    'line_cat': ['courtship', 'control_', 'blind', 'aIPg', 'aggression', 'GMR71G01', 'sexseparated'],
-    'female': ['female'],
-    'manual': [
-        'perframe_aggression', 'perframe_chase', 'perframe_courtship', 'perframe_highfence2', 'perframe_wingext',
-        'perframe_wingflick',
-    ],
-}
-
+from evaluation.utils.utils import read_json, write_json
 
 # ---------------------------------------------------------------------------
 # Schedule (as apf.ml.train_binary_classifier)

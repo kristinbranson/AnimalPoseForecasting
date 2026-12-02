@@ -10,7 +10,7 @@ settings it reproduces the paper's numbers for the paper's models.
 
 Running the first command again resubmits only what hasn't finished and isn't already queued or running, so it also
 resumes a run after a failure or a walltime kill. Without LSF on the machine, the LSF commands are sent to the login
-node via ssh (evaluation/lsf.py). Useful options:
+node via ssh (evaluation/utils/lsf.py). Useful options:
 - `--local`: run every unfinished stage on this machine instead, one after the other (with `--status`: what is done).
 - `--sim_dir DIR`: reuse existing simulated windows instead of simulating.
 - `--max_windows N`: a quick test on N windows.
@@ -69,16 +69,16 @@ command-line entry points, which parse arguments and call them.
 | file | what |
 |---|---|
 | `stages.py` | the evaluation: run directory, settings, the stages, running them one after the other, summary |
-| `simulation_windows.py` | which windows are simulated, window files, checks that simulations match the test track |
-| `loading.py` | the model, its config, and data prepared with the model's normalization and binning |
 | `cache_hidden.py` | hidden states at the last position of every context window, for chosen layers, on several GPUs, resumable; the cache files and reading them (`load_cache` for notebooks) |
 | `probes.py` | linear probes on cached hidden states: trained on one cache and scored on others, or already trained probes scored on another cache |
 | `realism.py` | feature distributions and the real-vs-simulated discriminator |
-| `behaviors.py` | JAABA classifiers and a walking detector run on the real and simulated side of each window |
+| `jaaba_detect.py` | JAABA classifiers run on the real and simulated side of each window |
 | `video.py` | sample video of simulated windows |
-| `lsf.py` | running the stages as LSF jobs |
-| `utils.py` | JSON and npz files written atomically, the CPUs a process may use |
-| `animals/fly.py` | everything fly-specific: MABe22 test2 split, the paper's 11 probe categories, 29 pose and velocity features, JAABA classifiers and walking parameters, the video's windows |
+| `utils/simulation_windows.py` | which windows are simulated, window files, checks that simulations match the test track, a window's segment for the behavior detectors |
+| `utils/loading.py` | the model, its config, and data prepared with the model's normalization and binning |
+| `utils/lsf.py` | running the stages as LSF jobs |
+| `utils/utils.py` | JSON and npz files written atomically, the CPUs a process may use |
+| `animals/fly.py` | everything fly-specific: MABe22 test2 split, the probe category groups and the paper's 11 categories, 29 pose and velocity features, JAABA classifiers, walking (with `flyllm/heuristic_behaviors.py`), the video's windows |
 | `scripts/evaluate.py` | submits the evaluation to LSF, or runs it here (`--local`); also runs one stage of a run |
 | `scripts/run_cache_hidden.py` | caches hidden states on its own |
 | `scripts/train_probes.py` | trains probes on one cache and scores them on others |
@@ -101,4 +101,4 @@ For now the only profile is `animals/fly.py`, which `stages.py` uses (`PROFILE`)
 | `make_video(track, sim_dir, out_path, n_workers)` | optional: the sample video |
 
 Configs are read with `flyllm.config.read_config` and datasets built with `flyllm.prepare.init_datasets`
-(`loading.py`).
+(`utils/loading.py`).
