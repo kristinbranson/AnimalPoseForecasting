@@ -52,9 +52,9 @@ def train(
         start_epoch: int = 0,
         savefilestr: str | None = None,
         save_epoch: int | None = None,
+        val_epoch: int = 1,
         use_autocast: bool = False,
         autocast_dtype: str | torch.dtype = 'bfloat16',
-        val_epoch: int = 1,
         use_sdpa_math_kernel: bool = True,
 ) -> tuple[TransformerModel, TransformerModel, dict]:
     """ Trains a model on train_dataloader, using val_dataloader to select the best_model.
@@ -81,14 +81,14 @@ def train(
         start_epoch: If resuming training, the epoch to start from. Defaults to 0.
         savefilestr: Saves the model to this file every save_epoch epochs. Defaults to None.
         save_epoch: Number of epochs between saving the model. If None, does not save. Defaults to None.
+        val_epoch: Computes the validation loss every val_epoch epochs, and always after the last epoch.
+            Validation losses for other epochs are left as nan, and the best model is selected among the
+            epochs that were validated. Defaults to 1.
         use_autocast: If True, runs model forward passes (training and validation) under torch.autocast with
             dtype autocast_dtype. This is much faster on recent GPUs. Weights, gradients, optimizer state, and
             losses stay float32. Defaults to False.
         autocast_dtype: dtype used for autocast if use_autocast is True, e.g. 'bfloat16'. Ignored if
             use_autocast is False. Defaults to 'bfloat16'.
-        val_epoch: Computes the validation loss every val_epoch epochs, and always after the last epoch.
-            Validation losses for other epochs are left as nan, and the best model is selected among the
-            epochs that were validated. Defaults to 1.
         use_sdpa_math_kernel: If True, training and validation run under sdpa_kernel(SDPBackend.MATH), which
             restricts attention to PyTorch's unfused implementation. This was needed to avoid nans in
             training, but it is slower than the fused kernels PyTorch otherwise chooses, and stores the full
@@ -110,8 +110,8 @@ def train(
     else:
         # compute_loss_mixed uses autocast iff autocast_dtype is not None
         autocast_dtype = None
-    if val_epoch is None or val_epoch < 1:
-        val_epoch = 1
+    if not isinstance(val_epoch, int) or isinstance(val_epoch, bool) or val_epoch < 1:
+        raise ValueError(f'val_epoch must be an integer >= 1, but is {val_epoch}')
 
     # Optimizer
     num_training_steps = num_train_epochs * len(train_dataloader)
