@@ -2,14 +2,16 @@
 
 For every (agent, frame) that ends a full context window, the model runs on that window (with the causal mask, as in
 training, or without it as the paper's caching script did) and the hidden state at the window's last position is
-stored, for the requested layers only. The datasets are built with the dataset_params stored in the model file
+stored, for the requested layers only. With include_short_context, the hidden states of the frames with fewer
+than contextl - 1 earlier frames in their session, which have context lengths shorter than the full trained contextl,
+are stored too. The datasets are built with the dataset_params stored in the model file
 (z-score and bin parameters), never recomputed from the data, so any data file can be used.
 
 All GPUs visible to the process are used: the data is loaded once, then one process per GPU is forked, sharing the
 data arrays. Run it with evaluation/scripts/run_cache_hidden.py.
 
 A cache directory, one per data file (CACHE_DIR/<data file name>/), holds:
-    rows.npz         agent, frame (int32): row i of every layer file is the window ending at frame[i] of agent[i]
+    rows.npz         agent, frame (int32): row i of every layer file is the hidden state of agent[i] at frame[i]
     layer_XX.npy     (n_rows, d_model) float32, one per cached layer
     labels.npy       (n_rows, n_categories) int8 behavior labels of each row: 1, 0, or -1 for unlabeled
     meta.json        what was cached and how, including the category names (columns of labels.npy)
@@ -24,7 +26,6 @@ import time
 import numpy as np
 import torch
 from numpy.lib.format import open_memmap
-from numpy.lib.stride_tricks import sliding_window_view
 
 from evaluation.utils import loading
 from evaluation.utils.utils import read_json, write_json
@@ -56,31 +57,41 @@ def row_labels(data, agents, frames):
     return out
 
 
-def window_rows(dataset):
-    """(agents, frames), sorted by agent then frame, of all frames that end a full context window."""
+def window_rows(dataset, include_short_context=False):
+    """(agents, frames, window_starts), sorted by agent then frame, of all frames to cache. 
+    If include_short_context==False, then this is all frames that end a full context window (default). 
+    If include_short_context==True, then this is all frames. 
+    window_starts[i] is the start of the window for computing the hidden state for agents[i], frames[i]
+    """
     contextl = dataset.context_length
-    agents, frames = [], []
+    agents, frames, window_starts = [], [], []
     for session in dataset.sessions:
-        f = np.arange(session.start_frame + contextl - 1, session.start_frame + session.duration)
+        start = session.start_frame if include_short_context else session.start_frame + contextl - 1
+        f = np.arange(start, session.start_frame + session.duration)
         agents.append(np.full(len(f), session.agent_id))
         frames.append(f)
+        window_starts.append(np.maximum(f - contextl + 1, session.start_frame))
     agents = np.concatenate(agents).astype(np.int32)
     frames = np.concatenate(frames).astype(np.int32)
+    window_starts = np.concatenate(window_starts).astype(np.int32)
     order = np.lexsort((frames, agents))
-    return agents[order], frames[order]
+    return agents[order], frames[order], window_starts[order]
 
 
 class WindowBatches(torch.utils.data.Dataset):
     """Item i is the batch of input windows (batch, contextl, d_input) for rows [i*batch_size, (i+1)*batch_size).
 
     Slices the input arrays directly, concatenated in the same order as Dataset.get_chunk.
+
+    A row's window holds the inputs from the row's window start to the row's frame, at indices 0 to last_index, 
+    and zeros at any later indices.
     """
 
-    def __init__(self, dataset, agents, frames, batch_size):
+    def __init__(self, dataset, agents, frames, window_starts, batch_size):
         self.arrays = [data.array for data in dataset.inputs.values()]
         self.d_input = sum(array.shape[-1] for array in self.arrays)
         self.contextl = dataset.context_length
-        self.agents, self.frames = agents, frames
+        self.agents, self.frames, self.window_starts = agents, frames, window_starts
         self.batch_size = batch_size
 
     def __len__(self):
@@ -88,15 +99,18 @@ class WindowBatches(torch.utils.data.Dataset):
 
     def __getitem__(self, i):
         sl = slice(i * self.batch_size, (i + 1) * self.batch_size)
-        agents, frames = self.agents[sl], self.frames[sl]
+        agents, frames, window_starts = self.agents[sl], self.frames[sl], self.window_starts[sl]
+        offsets = np.arange(self.contextl)
         batch = np.empty((len(frames), self.contextl, self.d_input), np.float32)
         for agent in np.unique(agents):
             rows = agents == agent
-            first = frames[rows] - self.contextl + 1
-            batch[rows] = np.concatenate(
-                [np.moveaxis(sliding_window_view(array[agent], self.contextl, axis=0)[first], -1, 1)
-                 for array in self.arrays], axis=-1)
-        return torch.from_numpy(batch)
+            # frame numbers (n_rows, contextl), kept inside the array; the entries after each row's frame are
+            # zeroed below
+            window = np.minimum(window_starts[rows, None] + offsets, self.arrays[0].shape[1] - 1)
+            batch[rows] = np.concatenate([array[agent][window] for array in self.arrays], axis=-1)
+        last_index = (frames - window_starts).astype(np.int64)
+        batch[offsets > last_index[:, None]] = 0
+        return torch.from_numpy(batch), torch.from_numpy(last_index)
 
 
 # ---------------------------------------------------------------------------
@@ -106,9 +120,10 @@ class WindowBatches(torch.utils.data.Dataset):
 N_FLOAT32_LAYERS_UNDER_AUTOCAST = 1  # see hidden_last
 
 
-def hidden_last(model, x, layers, mask, autocast_dtype=None):
+def hidden_last(model, x, layers, mask, autocast_dtype=None, last_index=None):
     """Hidden states at the last position of the windows x, for the given layers: (len(layers), batch, d_model).
 
+    last_index: (batch,) int64, the index of each window's last frame, where its hidden state is taken; None uses -1
     mask: the causal mask, or None for full (bidirectional) attention within the window.
 
     Same computation as TransformerModel.forward, but stops after the last requested layer and skips the decoder.
@@ -119,6 +134,8 @@ def hidden_last(model, x, layers, mask, autocast_dtype=None):
     blocks = model.transformer_encoder.layers
     last = max(layers)
     out = {}
+    rows = torch.arange(x.shape[0], device=x.device)
+    last_index = torch.full_like(rows, x.shape[1] - 1) if last_index is None else last_index
     nfp32 = (getattr(model, 'n_float32_layers_under_autocast', N_FLOAT32_LAYERS_UNDER_AUTOCAST)
              if autocast_dtype is not None else last + 1)
     with torch.autocast(x.device.type, enabled=False):
@@ -126,13 +143,13 @@ def hidden_last(model, x, layers, mask, autocast_dtype=None):
         for i in range(min(nfp32, last + 1)):
             h = blocks[i](h, src_mask=mask, is_causal=mask is not None)
             if i in layers:
-                out[i] = h[:, -1].float()
+                out[i] = h[rows, last_index].float()
     if nfp32 <= last:
         with torch.autocast(x.device.type, dtype=autocast_dtype):
             for i in range(nfp32, last + 1):
                 h = blocks[i](h, src_mask=mask, is_causal=mask is not None)
                 if i in layers:
-                    out[i] = h[:, -1].float()
+                    out[i] = h[rows, last_index].float()
     return torch.stack([out[i] for i in layers])
 
 
@@ -151,8 +168,9 @@ def prepare_store(out_dir, meta, agents, frames, labels, overwrite):
     if os.path.exists(meta_path) and not overwrite:
         old = read_json(meta_path)
         keys = ['model_path', 'data_path', 'layers', 'n_rows', 'd_model', 'contextl', 'unit_rows', 'autocast',
-                'augment_flip', 'causal_mask']
+                'augment_flip', 'causal_mask', 'include_short_context']
         old.setdefault('causal_mask', True)  # caches written before the option existed were causal
+        old.setdefault('include_short_context', False)
         diff = {k: (old.get(k), meta[k]) for k in keys if old.get(k) != meta[k]}
         if diff:
             raise ValueError(f"{out_dir} holds a different cache {diff}; pass --overwrite to replace it")
@@ -180,7 +198,7 @@ def prepare_store(out_dir, meta, agents, frames, labels, overwrite):
 
 def run_worker(gpu, n_workers, ctx):
     """Computes the units assigned to this worker (unit % n_workers == gpu) and writes them into the store."""
-    dataset, agents, frames = ctx['dataset'], ctx['agents'], ctx['frames']
+    dataset, agents, frames, window_starts = ctx['dataset'], ctx['agents'], ctx['frames'], ctx['window_starts']
     out_dir, layers, unit_rows = ctx['out_dir'], ctx['layers'], ctx['unit_rows']
     n_units = math.ceil(len(frames) / unit_rows)
     todo = [u for u in range(gpu, n_units, n_workers) if not os.path.exists(unit_marker(out_dir, u))]
@@ -209,12 +227,13 @@ def run_worker(gpu, n_workers, ctx):
     for k, unit in enumerate(todo):
         r0, r1 = unit * unit_rows, min((unit + 1) * unit_rows, len(frames))
         loader = torch.utils.data.DataLoader(
-            WindowBatches(dataset, agents[r0:r1], frames[r0:r1], ctx['batch_size']), batch_size=None,
-            num_workers=ctx['num_workers'], pin_memory=device.type == 'cuda')
+            WindowBatches(dataset, agents[r0:r1], frames[r0:r1], window_starts[r0:r1], ctx['batch_size']),
+            batch_size=None, num_workers=ctx['num_workers'], pin_memory=device.type == 'cuda')
         row = r0
         with torch.inference_mode():
-            for batch in loader:
-                hidden = hidden_last(model, batch.to(device, non_blocking=True), layers, mask, autocast_dtype)
+            for batch, last_index in loader:
+                hidden = hidden_last(model, batch.to(device, non_blocking=True), layers, mask, autocast_dtype,
+                                     last_index.to(device, non_blocking=True))
                 hidden = hidden.cpu().numpy()
                 for out, h in zip(outs, hidden):
                     out[row:row + len(batch)] = h
@@ -251,7 +270,8 @@ def run_all(ctx, n_gpus):
 
 def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=None, *, batch_size=1024,
                         unit_rows=200_000, num_workers=4, n_gpus=None, autocast='off', augment_flip=None,
-                        dataset_cache_dir=None, max_rows=None, overwrite=False, causal_mask=True):
+                        dataset_cache_dir=None, max_rows=None, overwrite=False, causal_mask=True,
+                        include_short_context=False):
     """Caches the hidden states of `layers` (e.g. '5' or '0,6,11') for every data file, in
     cache_dir/<data file name>/ (see the module docstring); resumes a partly computed cache.
 
@@ -268,7 +288,11 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
         overwrite: discard an existing cache instead of resuming.
         causal_mask: False for full attention within each window, as the paper's caching script did (for comparison
             only; not how the model ran in training).
+        include_short_context: also cache the frames with fewer than contextl - 1 earlier frames in their session
+            (needs causal_mask).
     """
+    if include_short_context and not causal_mask:
+        raise ValueError("include_short_context needs the causal mask")
     config = loading.load_config(config_path, model_path)
     if dataset_cache_dir is not None:
         config['dataset_cache_dir'] = dataset_cache_dir
@@ -289,10 +313,10 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
         out_dir = os.path.join(cache_dir, name)
         t0 = time.time()
         dataset, data = loading.load_dataset(config, data_path)
-        agents, frames = window_rows(dataset)
+        agents, frames, window_starts = window_rows(dataset, include_short_context)
         if max_rows is not None and max_rows < len(frames):
             keep = np.unique(np.linspace(0, len(frames) - 1, max_rows).astype(int))  # spread over all agents
-            agents, frames = agents[keep], frames[keep]
+            agents, frames, window_starts = agents[keep], frames[keep], window_starts[keep]
         # The behavior labels of every row are stored with the hidden states (labels.npy, one column per category,
         # named in meta.json), because only here is the data file loaded: probes.py then needs only the cache, not
         # the data and the dataset code, and its training and test rows line up with the labels by construction
@@ -306,6 +330,7 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
             'unit_rows': unit_rows, 'autocast': autocast, 'dtype': 'float32',
             'augment_flip': augment_flip, 'categories': categories,
             'causal_mask': causal_mask,
+            'include_short_context': include_short_context,
             'position': 'last position of each ' + ('causal' if causal_mask else 'unmasked') + ' window',
         }
         gb = meta['n_rows'] * meta['d_model'] * 4 * len(layers) / 1e9
@@ -313,8 +338,8 @@ def cache_hidden_states(config_path, model_path, cache_dir, layers, data_paths=N
               flush=True)
         prepare_store(out_dir, meta, agents, frames, labels, overwrite)
         del labels
-        ctx = dict(dataset=dataset, agents=agents, frames=frames, out_dir=out_dir, layers=layers,
-                   unit_rows=unit_rows, config=config, model_path=model_path,
+        ctx = dict(dataset=dataset, agents=agents, frames=frames, window_starts=window_starts, out_dir=out_dir,
+                   layers=layers, unit_rows=unit_rows, config=config, model_path=model_path,
                    batch_size=batch_size, num_workers=num_workers, autocast=autocast,
                    causal_mask=causal_mask)
         run_all(ctx, n_gpus)
