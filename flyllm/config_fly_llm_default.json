@@ -145,9 +145,6 @@
     "_comment_val_epoch": "compute the validation loss every val_epoch epochs (and always after the last epoch)",
     "val_epoch": 5,
 
-    "_comment_use_compile": "whether to run model forward passes during training and validation through torch.compile (1.27x as fast per step on an A6000, but no faster on an H100, and compiling takes about a minute at the start of training)",
-    "use_compile": false,
-
     "_comment_use_sdpa_math_kernel": "whether to run training and validation under sdpa_kernel(SDPBackend.MATH), restricting attention to PyTorch's unfused implementation; this was needed to avoid nans in training, but is slower than the fused kernels PyTorch otherwise chooses",
     "use_sdpa_math_kernel": true,
 
