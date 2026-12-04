@@ -1,7 +1,7 @@
 """Build the dataset cache file for a config, the one a training run with that config would load, and exit.
 
 Does nothing if the cache file already exists.  Doesn't use the GPU, so it can run on CPU-only nodes.  Run it as
-python -m flyllm.build_dataset_cache.
+python -m scripts.flyllm.build_dataset_cache.
 """
 
 import argparse
@@ -9,7 +9,7 @@ import logging
 import os
 import sys
 
-from apf.lsf import limit_threads_to_lsf_slots
+from cluster.lsf import limit_threads_to_lsf_slots
 
 limit_threads_to_lsf_slots()
 

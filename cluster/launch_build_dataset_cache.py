@@ -1,14 +1,15 @@
 """
 Submit a job to the Janelia cluster that builds the dataset cache file for a config with
-flyllm.build_dataset_cache, on a CPU-only node.  Run it as python -m flyllm.launch_build_dataset_cache.
+scripts.<animal>.build_dataset_cache, on a CPU-only node.  Run it as python -m cluster.launch_build_dataset_cache.
 
 Submits, from the current dir, the equivalent of:
     ssh -A login2 bsub -n <slot count> -q <queue> -W <run limit> -P branson -cwd <current dir> \\
         -oo <out dir>/out.txt -eo <out dir>/err.txt \\
-        <python> -m flyllm.build_dataset_cache <config file path>
+        <python> -m scripts.<animal>.build_dataset_cache <config file path>
 
-where <out dir> is given by the --outdir option (default: <current dir>/runs/<config name>_build_dataset_cache_run_NN,
-numbered as flyllm.launch_train numbers its runs), and must not already exist.  <config name> is the config file
+where <animal> is given by the --animal option (default: flyllm), and <out dir> by the --outdir option (default:
+<current dir>/runs/<config name>_build_dataset_cache_run_NN, numbered as cluster.launch_train numbers its runs), and
+must not already exist.  <config name> is the config file
 name without .json.  The job's logs go in <out dir>, and the cache file goes in the config's dataset_cache_dir.  The
 job does nothing if the cache file already exists.  <python> is the running Python, so the job runs in the same
 environment.
@@ -18,8 +19,8 @@ import argparse
 import sys
 from pathlib import Path
 
-from apf.lsf import submit_job
-from flyllm.launch_train import default_out_dir_path
+from cluster.launch_train import DEFAULT_ANIMAL, default_out_dir_path
+from cluster.lsf import animal_script_module_name, submit_job
 
 DEFAULT_QUEUE = 'local'
 # 15GB per slot in the CPU queues, and building the female fly datasets peaked at 157GB
@@ -32,6 +33,9 @@ DEFAULT_RUN_LIMIT = '6:00'
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('configfile', help='config file name')
+    parser.add_argument('--animal', default=DEFAULT_ANIMAL,
+                        help=f'which animal\'s build_dataset_cache script to run, scripts.<animal>.build_dataset_cache '
+                             f'(default: {DEFAULT_ANIMAL})')
     parser.add_argument('--outdir', default=None,
                         help='directory for the job logs, which must not already exist '
                              '(default: runs/<config name>_build_dataset_cache_run_NN)')
@@ -41,6 +45,10 @@ def main():
     parser.add_argument('-W', '--runlimit', default=DEFAULT_RUN_LIMIT,
                         help=f'hard run time limit, as [hours:]minutes (default: {DEFAULT_RUN_LIMIT})')
     args = parser.parse_args()
+    try:
+        module_name = animal_script_module_name(args.animal, 'build_dataset_cache')
+    except ValueError as e:
+        parser.error(str(e))
     config_file_path = Path(args.configfile).resolve()
     if not config_file_path.exists():
         parser.error(f'config file {config_file_path} does not exist')
@@ -64,7 +72,7 @@ def main():
         '-cwd', str(current_dir_path),
         '-oo', str(out_dir_path / 'out.txt'),
         '-eo', str(out_dir_path / 'err.txt'),
-        sys.executable, '-m', 'flyllm.build_dataset_cache', str(config_file_path),
+        sys.executable, '-m', module_name, str(config_file_path),
     ])
 
 

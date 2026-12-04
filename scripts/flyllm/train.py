@@ -3,7 +3,7 @@ Train a fly forecasting model from a config file, as notebooks/train_fly_llm.py 
 checkpoints go to <out dir>/models.  The debug and loss figures are saved as PNG files in <out dir>/figs,
 overwritten each time they're updated.
 
-Run it as python -m flyllm.train.
+Run it as python -m scripts.flyllm.train.
 """
 
 import argparse
@@ -11,7 +11,7 @@ import json
 import logging
 import os
 
-from apf.lsf import limit_threads_to_lsf_slots
+from cluster.lsf import limit_threads_to_lsf_slots
 
 limit_threads_to_lsf_slots()
 
@@ -26,7 +26,7 @@ from apf.training import train
 from flyllm.plotting import initialize_debug_plots, initialize_loss_plots, update_debug_plots, update_loss_plots
 from flyllm.prepare import init_flyllm
 
-LOG = logging.getLogger('flyllm.train')
+LOG = logging.getLogger('scripts.flyllm.train')
 
 
 def save_figures(h: dict, fig_file_path_prefix: str) -> None:
