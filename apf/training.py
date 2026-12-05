@@ -13,7 +13,6 @@ from apf.models import (
     sanity_check_temporal_dep,
     compute_loss_mixed,
     mixed_causal_criterion,
-    pred_to_float32,
     TransformerModel,
 )
 from apf.io import save_model
@@ -168,8 +167,6 @@ def train(
                 else:
                     pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
                                  use_autocast=use_autocast)
-                # compute the loss in float32
-                pred = pred_to_float32(pred)
                 loss, loss_discrete, loss_continuous = criterion(
                     example, pred, weight_discrete=weight_discrete, extraout=True
                 )

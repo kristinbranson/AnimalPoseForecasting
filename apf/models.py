@@ -766,6 +766,9 @@ class TransformerModel(torch.nn.Module):
             else:
                 output = self.decoder(output)
 
+        # the output is always float32, whether or not autocast was used
+        output = output.float()
+
         if self.is_mixed:
             output_continuous = output[..., :self.d_output_continuous]
             output_discrete = output[..., self.d_output_continuous:].reshape(
@@ -1431,7 +1434,6 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, use_aut
             else:
                 pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
                              use_autocast=use_autocast)
-            pred = pred_to_float32(pred)
             loss_curr, loss_discrete_curr, loss_continuous_curr = mixed_causal_criterion(
                 example, pred, weight_discrete=weight_discrete, extraout=True
             )
@@ -1445,15 +1447,6 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, use_aut
         loss_discrete = loss_discrete.item() / nmask
         loss_continuous = loss_continuous.item() / nmask
         return loss, loss_discrete, loss_continuous
-
-
-def pred_to_float32(pred):
-    """ Casts floating-point tensors in a model prediction (dict or tensor) to float32, e.g. after an
-    autocast forward pass, so that losses are computed in full precision.
-    """
-    def tofloat(v):
-        return v.float() if torch.is_tensor(v) and v.is_floating_point() else v
-    return pred_apply_fun(pred, tofloat)
 
 
 def update_loss_nepochs(loss_epoch, nepochs):
