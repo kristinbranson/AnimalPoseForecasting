@@ -735,8 +735,8 @@ class TransformerModel(torch.nn.Module):
       output Tensor of shape [batch_size, seq_len, ntoken]
     """
 
-        def autocast(enabled):
-            return torch.autocast(device_type=src.device.type, enabled=enabled, dtype=torch.bfloat16)
+        def autocast(is_enabled):
+            return torch.autocast(device_type=src.device.type, enabled=is_enabled, dtype=torch.bfloat16)
 
         # the input embedding is always computed in float32
         with autocast(False):
@@ -754,7 +754,8 @@ class TransformerModel(torch.nn.Module):
         output = src
         hidden_states = []
         for i, layer in enumerate(self.transformer_encoder.layers):
-            with autocast(use_autocast and i >= self.n_float32_layers_under_autocast):
+            do_use_autocast_for_this_layer = (use_autocast and i >= self.n_float32_layers_under_autocast)
+            with autocast(do_use_autocast_for_this_layer):
                 output = layer(output, src_mask=mask, is_causal=is_causal)
             if return_hidden:
                 hidden_states.append(output.detach().float().cpu().numpy())
