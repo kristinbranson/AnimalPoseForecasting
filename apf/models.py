@@ -1,4 +1,3 @@
-import contextlib
 import numpy as np
 import math
 import typing
@@ -638,8 +637,8 @@ class FlattenedDecoderTransformer(torch.nn.Module):
 
 class TransformerModel(torch.nn.Module):
 
-    # Under torch.autocast, the input embedding and this many initial transformer layers are computed in
-    # float32. The embedding is scaled by sqrt(d_model) before the first layer, which makes that layer's
+    # When use_autocast is True, the input embedding and this many initial transformer layers are still computed
+    # in float32. The embedding is scaled by sqrt(d_model) before the first layer, which makes that layer's
     # attention logits very large (~1e4), so bf16 rounding there badly distorts the attention and gradients.
     n_float32_layers_under_autocast = 1
 
@@ -736,69 +735,47 @@ class TransformerModel(torch.nn.Module):
       output Tensor of shape [batch_size, seq_len, ntoken]
     """
 
-        # Run the whole forward pass under bfloat16 autocast if use_autocast is True; the embedding and the
-        # first layers opt back out of it below
-        outer_context = torch.autocast(device_type=src.device.type, enabled=use_autocast, dtype=torch.bfloat16)
-        with outer_context:
-            autocast_on = torch.is_autocast_enabled(src.device.type)
-            nfp32 = self.n_float32_layers_under_autocast if autocast_on else 0
-            context = torch.autocast(device_type=src.device.type, enabled=False) if autocast_on else contextlib.nullcontext()
-            with context:
-                if autocast_on:
-                    src = src.float()
+        def autocast(enabled):
+            return torch.autocast(device_type=src.device.type, enabled=enabled, dtype=torch.bfloat16)
 
-                # project input into d_model space, multiple by sqrt(d_model) for reasons?
-                src = self.encoder(src) * math.sqrt(self.d_model)
+        # the input embedding is always computed in float32
+        with autocast(False):
+            # project input into d_model space, multiple by sqrt(d_model) for reasons?
+            src = self.encoder(src) * math.sqrt(self.d_model)
 
-                # add in the positional encoding of where in the sentence the words occur
-                # it is weird to me that these are added, but I guess it would be almost
-                # the same to have these be combined in a single linear layer
-                src = self.pos_encoder(src)
+            # add in the positional encoding of where in the sentence the words occur
+            # it is weird to me that these are added, but I guess it would be almost
+            # the same to have these be combined in a single linear layer
+            src = self.pos_encoder(src)
 
-                if return_hidden:
-                    hidden_states = []
-                for layer in self.transformer_encoder.layers[:nfp32]:
-                    src = layer(src, src_mask=mask, is_causal=is_causal)
-                    if return_hidden:
-                        hidden_states.append(src.detach().cpu().numpy())
+        # main transformer layers; the first n_float32_layers_under_autocast of them are always computed in float32
+        # looping over the layers matches calling transformer_encoder because the encoder has no final norm
+        assert self.transformer_encoder.norm is None
+        output = src
+        hidden_states = []
+        for i, layer in enumerate(self.transformer_encoder.layers):
+            with autocast(use_autocast and i >= self.n_float32_layers_under_autocast):
+                output = layer(output, src_mask=mask, is_causal=is_causal)
+            if return_hidden:
+                hidden_states.append(output.detach().float().cpu().numpy())
 
-            # main transformer layers
-            if nfp32 > 0:
-                # remaining layers under autocast; the encoder has no final norm, so this matches transformer_encoder
-                assert self.transformer_encoder.norm is None
-                output = src
-                for layer in self.transformer_encoder.layers[nfp32:]:
-                    output = layer(output, src_mask=mask, is_causal=is_causal)
-                    if return_hidden:
-                        hidden_states.append(output.detach().float().cpu().numpy())
-            elif return_hidden:
-                output = src
-                for layer in self.transformer_encoder.layers:
-                    output = layer(
-                        output,
-                        src_mask=mask,
-                        is_causal=is_causal,
-                    )
-                    hidden_states.append(output.detach().cpu().numpy())
-            else:
-                output = self.transformer_encoder(src, mask=mask, is_causal=is_causal)
-
-            # project back to d_output space
+        # project back to d_output space
+        with autocast(use_autocast):
             if gt is not None:
                 output = self.decoder(output, gt=gt)
             else:
                 output = self.decoder(output)
 
-            if self.is_mixed:
-                output_continuous = output[..., :self.d_output_continuous]
-                output_discrete = output[..., self.d_output_continuous:].reshape(
-                    output.shape[:-1] + (self.d_output_discrete, self.nbins))
-                output = {'continuous': output_continuous, 'discrete': output_discrete}
-            else:
-                output = {'continuous': output}
+        if self.is_mixed:
+            output_continuous = output[..., :self.d_output_continuous]
+            output_discrete = output[..., self.d_output_continuous:].reshape(
+                output.shape[:-1] + (self.d_output_discrete, self.nbins))
+            output = {'continuous': output_continuous, 'discrete': output_discrete}
+        else:
+            output = {'continuous': output}
 
-            if return_hidden:
-                output['hidden'] = hidden_states
+        if return_hidden:
+            output['hidden'] = hidden_states
 
         return output
 
