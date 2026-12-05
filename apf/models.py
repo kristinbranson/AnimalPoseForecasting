@@ -722,6 +722,7 @@ class TransformerModel(torch.nn.Module):
     def forward(
             self, src: torch.Tensor, mask: torch.Tensor = None, is_causal: bool = False,
             return_hidden: bool = False, gt: torch.Tensor = None,
+            use_autocast: bool = False,
     ) -> torch.Tensor:
         """
     Args:
@@ -729,69 +730,75 @@ class TransformerModel(torch.nn.Module):
       src_mask: Tensor, shape [seq_len, seq_len]
       return_hidden: Whether to include hidden states in the output. Hidden states are stored as a list of float arrays
         of shape (batch_size, seq_len, d_model).
+      use_autocast: If True, runs the forward pass under torch.autocast with dtype bfloat16, except for the input
+        embedding and the first n_float32_layers_under_autocast transformer layers, which stay float32.
     Returns:
       output Tensor of shape [batch_size, seq_len, ntoken]
     """
 
-        autocast_on = torch.is_autocast_enabled(src.device.type)
-        nfp32 = self.n_float32_layers_under_autocast if autocast_on else 0
-        context = torch.autocast(device_type=src.device.type, enabled=False) if autocast_on else contextlib.nullcontext()
-        with context:
-            if autocast_on:
-                src = src.float()
+        # Run the whole forward pass under bfloat16 autocast if use_autocast is True; the embedding and the
+        # first layers opt back out of it below
+        outer_context = torch.autocast(device_type=src.device.type, enabled=use_autocast, dtype=torch.bfloat16)
+        with outer_context:
+            autocast_on = torch.is_autocast_enabled(src.device.type)
+            nfp32 = self.n_float32_layers_under_autocast if autocast_on else 0
+            context = torch.autocast(device_type=src.device.type, enabled=False) if autocast_on else contextlib.nullcontext()
+            with context:
+                if autocast_on:
+                    src = src.float()
 
-            # project input into d_model space, multiple by sqrt(d_model) for reasons?
-            src = self.encoder(src) * math.sqrt(self.d_model)
+                # project input into d_model space, multiple by sqrt(d_model) for reasons?
+                src = self.encoder(src) * math.sqrt(self.d_model)
 
-            # add in the positional encoding of where in the sentence the words occur
-            # it is weird to me that these are added, but I guess it would be almost
-            # the same to have these be combined in a single linear layer
-            src = self.pos_encoder(src)
+                # add in the positional encoding of where in the sentence the words occur
+                # it is weird to me that these are added, but I guess it would be almost
+                # the same to have these be combined in a single linear layer
+                src = self.pos_encoder(src)
+
+                if return_hidden:
+                    hidden_states = []
+                for layer in self.transformer_encoder.layers[:nfp32]:
+                    src = layer(src, src_mask=mask, is_causal=is_causal)
+                    if return_hidden:
+                        hidden_states.append(src.detach().cpu().numpy())
+
+            # main transformer layers
+            if nfp32 > 0:
+                # remaining layers under autocast; the encoder has no final norm, so this matches transformer_encoder
+                assert self.transformer_encoder.norm is None
+                output = src
+                for layer in self.transformer_encoder.layers[nfp32:]:
+                    output = layer(output, src_mask=mask, is_causal=is_causal)
+                    if return_hidden:
+                        hidden_states.append(output.detach().float().cpu().numpy())
+            elif return_hidden:
+                output = src
+                for layer in self.transformer_encoder.layers:
+                    output = layer(
+                        output,
+                        src_mask=mask,
+                        is_causal=is_causal,
+                    )
+                    hidden_states.append(output.detach().cpu().numpy())
+            else:
+                output = self.transformer_encoder(src, mask=mask, is_causal=is_causal)
+
+            # project back to d_output space
+            if gt is not None:
+                output = self.decoder(output, gt=gt)
+            else:
+                output = self.decoder(output)
+
+            if self.is_mixed:
+                output_continuous = output[..., :self.d_output_continuous]
+                output_discrete = output[..., self.d_output_continuous:].reshape(
+                    output.shape[:-1] + (self.d_output_discrete, self.nbins))
+                output = {'continuous': output_continuous, 'discrete': output_discrete}
+            else:
+                output = {'continuous': output}
 
             if return_hidden:
-                hidden_states = []
-            for layer in self.transformer_encoder.layers[:nfp32]:
-                src = layer(src, src_mask=mask, is_causal=is_causal)
-                if return_hidden:
-                    hidden_states.append(src.detach().cpu().numpy())
-
-        # main transformer layers
-        if nfp32 > 0:
-            # remaining layers under autocast; the encoder has no final norm, so this matches transformer_encoder
-            assert self.transformer_encoder.norm is None
-            output = src
-            for layer in self.transformer_encoder.layers[nfp32:]:
-                output = layer(output, src_mask=mask, is_causal=is_causal)
-                if return_hidden:
-                    hidden_states.append(output.detach().float().cpu().numpy())
-        elif return_hidden:
-            output = src
-            for layer in self.transformer_encoder.layers:
-                output = layer(
-                    output,
-                    src_mask=mask,
-                    is_causal=is_causal,
-                )
-                hidden_states.append(output.detach().cpu().numpy())
-        else:
-            output = self.transformer_encoder(src, mask=mask, is_causal=is_causal)
-
-        # project back to d_output space
-        if gt is not None:
-            output = self.decoder(output, gt=gt)
-        else:
-            output = self.decoder(output)
-
-        if self.is_mixed:
-            output_continuous = output[..., :self.d_output_continuous]
-            output_discrete = output[..., self.d_output_continuous:].reshape(
-                output.shape[:-1] + (self.d_output_discrete, self.nbins))
-            output = {'continuous': output_continuous, 'discrete': output_discrete}
-        else:
-            output = {'continuous': output}
-
-        if return_hidden:
-            output['hidden'] = hidden_states
+                output['hidden'] = hidden_states
 
         return output
 
@@ -1441,15 +1448,12 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, use_aut
         loss_continuous = torch.tensor(0.0).to(device)
         nmask = 0
         for i, example in enumerate(dataloader):
-            context = torch.autocast(device_type=device.type, 
-                                     enabled=use_autocast,
-                                     dtype=torch.bfloat16)
-            with context:
-                if input_gt:
-                    pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
-                                 gt=example['labels_discrete'].to(device=device))
-                else:
-                    pred = model(example['input'].to(device=device), mask=mask, is_causal=True)
+            if input_gt:
+                pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
+                             gt=example['labels_discrete'].to(device=device), use_autocast=use_autocast)
+            else:
+                pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
+                             use_autocast=use_autocast)
             pred = pred_to_float32(pred)
             loss_curr, loss_discrete_curr, loss_continuous_curr = mixed_causal_criterion(
                 example, pred, weight_discrete=weight_discrete, extraout=True

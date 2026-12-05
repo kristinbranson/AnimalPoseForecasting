@@ -162,13 +162,12 @@ def train(
 
             nmask_train = 0
             for step, example in enumerate(train_dataloader):
-                context = torch.autocast(device_type=device.type, enabled=use_autocast, dtype=torch.bfloat16)
-                with context:
-                    if model.input_gt_for_training:
-                        pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
-                                     gt=example['labels_discrete'].to(device=device))
-                    else:
-                        pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal)
+                if model.input_gt_for_training:
+                    pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
+                                 gt=example['labels_discrete'].to(device=device), use_autocast=use_autocast)
+                else:
+                    pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
+                                 use_autocast=use_autocast)
                 # compute the loss in float32
                 pred = pred_to_float32(pred)
                 loss, loss_discrete, loss_continuous = criterion(
