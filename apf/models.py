@@ -735,8 +735,8 @@ class TransformerModel(torch.nn.Module):
 
         autocast_on = torch.is_autocast_enabled(src.device.type)
         nfp32 = self.n_float32_layers_under_autocast if autocast_on else 0
-
-        with torch.autocast(device_type=src.device.type, enabled=False) if autocast_on else contextlib.nullcontext():
+        context = torch.autocast(device_type=src.device.type, enabled=False) if autocast_on else contextlib.nullcontext()
+        with context:
             if autocast_on:
                 src = src.float()
 
@@ -1425,7 +1425,9 @@ def compute_loss(model, dataloader, dataset, device, mask, criterion, config):
             return loss
 
 
-def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocast_dtype=None, input_gt=False):
+def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, 
+                       use_autocast=False, autocast_dtype=None, 
+                       input_gt=False):
     """ Average loss of model over all examples in dataloader, in eval mode.
 
     autocast_dtype: if not None (e.g. torch.bfloat16), runs the model forward pass under torch.autocast
@@ -1441,7 +1443,10 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
         loss_continuous = torch.tensor(0.0).to(device)
         nmask = 0
         for i, example in enumerate(dataloader):
-            with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
+            context = torch.autocast(device_type=device.type, 
+                                     enabled=use_autocast,
+                                     dtype=torch.bfloat16)
+            with context:
                 if input_gt:
                     pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
                                  gt=example['labels_discrete'].to(device=device))

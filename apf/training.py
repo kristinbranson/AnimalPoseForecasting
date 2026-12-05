@@ -172,8 +172,8 @@ def train(
 
             nmask_train = 0
             for step, example in enumerate(train_dataloader):
-
-                with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=use_autocast):
+                context = torch.autocast(device_type=device.type, enabled=use_autocast, dtype=torch.bfloat16)
+                with context:
                     if model.input_gt_for_training:
                         pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
                                      gt=example['labels_discrete'].to(device=device))
@@ -222,7 +222,8 @@ def train(
             if do_val:
                 loss_epoch['val'][epoch], loss_epoch['val_discrete'][epoch], loss_epoch['val_continuous'][epoch] = \
                     compute_loss_mixed(model, val_dataloader, device, train_src_mask, weight_discrete=weight_discrete,
-                                       autocast_dtype=autocast_dtype, input_gt=model.input_gt_for_training)
+                                       use_autocast=use_autocast, autocast_dtype=autocast_dtype, 
+                                       input_gt=model.input_gt_for_training)
                 last_val_loss = loss_epoch['val'][epoch].item()
 
             if end_epoch_hook is not None:
