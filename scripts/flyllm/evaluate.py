@@ -6,6 +6,8 @@ does, but as a script.  It does two things with the validation data:
 - Simulates the flies open-loop: the model is given a burn-in of contextl real frames, and from then on its
   input is built from its own predictions.
 
+Both use the config's use_autocast setting, as validation during training does.
+
 The results go to <out dir>:
 
 - evaluation.json: the validation loss and what was simulated.
@@ -167,6 +169,7 @@ def evaluate(config_file_path: str,
         max_contextl=config['contextl'],
         agent_ids=agent_ids,
         start_frame=start_frame,
+        use_autocast=config.get('use_autocast', False),
     )
     # simulate stops early if the model predicts a nan, and leaves the rest of the simulated track nan
     is_simulation_complete = not np.any(np.isnan(pred_track[agent_ids]))

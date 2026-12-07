@@ -25,6 +25,7 @@ def simulate(
     start_frame: int = 1000,
     transformed_cache: np.ndarray = None,
     sanity_check_gt_labels: bool = False,
+    use_autocast: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """ Simulates an agent given model and some initialization.
 
@@ -42,6 +43,8 @@ def simulate(
         start_frame: First frame of the burn-in. The returned tracks cover frames
             [start_frame, start_frame + track_len); their first burn_in frames are real data, and
             prediction starts at frame start_frame + burn_in.
+        use_autocast: If True, runs the model forward passes under torch.autocast with dtype bfloat16, as
+            training and validation do when the config's use_autocast is set.
 
     Returns:
         gt_track: ground truth 2d track at each frame. Used for first burn_in frames.
@@ -113,7 +116,8 @@ def simulate(
         else:
             with torch.no_grad():
                 curr_input = model_input[:, frame0:curr_frame, :]
-                pred = model.output(curr_input, mask=mask, is_causal=True, return_hidden=return_hidden)
+                pred = model.output(curr_input, mask=mask, is_causal=True, return_hidden=return_hidden,
+                                    use_autocast=use_autocast)
 
         if return_hidden:
             for layer_id, out in enumerate(pred['hidden']):
