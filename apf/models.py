@@ -1102,6 +1102,55 @@ class ResNet1d(torch.nn.Module):
         return x
 
 
+def _collapsed_dimensions(is_height_collapsed, is_width_collapsed):
+    """ Returns the list of the dimensions that are collapsed, where -2 is the height and -1 is the width.
+    """
+    if is_height_collapsed:
+        if is_width_collapsed:
+            return [-2, -1]
+        else:
+            return [-2]
+    else:
+        if is_width_collapsed:
+            return [-1]
+        else:
+            return []
+
+
+def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dimensions):
+    """ Applies a linear layer to the channels and the collapsed dimensions of features.
+
+    Args:
+        linear: torch.nn.Linear whose input size is the number of channels times the size of features along each
+            collapsed dimension.
+        features: Tensor of shape (batch_size, channel_count, height, width).
+        collapsed_dimensions: list of the dimensions that are collapsed, where -2 is the height and -1 is the
+            width, as returned by _collapsed_dimensions.
+
+    Returns:
+        Tensor of shape (batch_size, d_output, output_height, output_width), where d_output is the output size of
+        linear. The output height is 1 if the height is collapsed, and height otherwise, and likewise the width.
+    """
+    # Split the height into an output height and a kernel height, and the width likewise. A collapsed dimension is
+    # all kernel, with an output size of 1, and a dimension that is not collapsed is all output, with a kernel
+    # size of 1.
+    batch_size, channel_count, height, width = features.shape
+    is_height_collapsed = -2 in collapsed_dimensions
+    is_width_collapsed = -1 in collapsed_dimensions
+    kernel_height = height if is_height_collapsed else 1
+    kernel_width = width if is_width_collapsed else 1
+    output_height = height // kernel_height
+    output_width = width // kernel_width
+    # Move the channels and the kernel dimensions to the end and flatten them into one
+    split_features = features.reshape(batch_size, channel_count, output_height, kernel_height, output_width,
+                                      kernel_width)
+    linear_input = split_features.permute(0, 2, 4, 1, 3, 5).reshape(
+        batch_size, output_height, output_width, channel_count * kernel_height * kernel_width)
+    linear_output = layer(linear_input)
+    # (batch_size, output_height, output_width, d_output) -> (batch_size, d_output, output_height, output_width)
+    return linear_output.permute(0, 3, 1, 2)
+
+
 class ResNet2d(torch.nn.Module):
     def __init__(self, channels, d_output, d_input=None, no_input_channels=False, single_output=False, transpose=False,
                  **kwargs):
@@ -1129,29 +1178,31 @@ class ResNet2d(torch.nn.Module):
             self.layers.append(ResidualBlock2d(channels[i], channels[i + 1], **kwargs))
             if d_input is not None:
                 sz = self.layers[-1].compute_output_shape(sz[1:])
-        self.collapse_dim = []
-        # whether self.fc is a linear layer over the channels and the dimensions in collapse_dim
-        self.is_fc_over_collapse_dim = False
+        # self.collapse_dim lists the dimensions (-2 for height, -1 for width) that the output does not have.
+        # self.is_fc_over_collapse_dim says whether self.fc is a linear layer over the channels and those dimensions.
         if single_output:
             if d_input is None:
                 self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
                 self.fc = torch.nn.Linear(channels[-1], d_output)
                 self.collapse_dim = [-2, -1]
+                self.is_fc_over_collapse_dim = False
             else:
+                # The height and the width are each collapsed if their size was given in d_input
+                is_height_collapsed, is_width_collapsed = is_d_input
+                kernel_height = int(sz[1]) if is_height_collapsed else 1
+                kernel_width = int(sz[2]) if is_width_collapsed else 1
                 self.avg_pool = None
-                k = [1, 1]
-                for i in range(2):
-                    if is_d_input[i]:
-                        k[i] = int(sz[i + 1])
-                        self.collapse_dim.append(-2 + i)
-                # This is equivalent to a Conv2d with kernel size k and no padding, applied to an input whose size
-                # is k[i] along each dimension in collapse_dim. It is a Linear because cuDNN picks a very slow
-                # kernel for the backward pass of such a convolution.
-                self.fc = torch.nn.Linear(channels[-1] * k[0] * k[1], d_output)
+                # This is equivalent to a Conv2d with kernel size (kernel_height, kernel_width) and no padding,
+                # applied to an input whose size equals the kernel size along each dimension in collapse_dim. It is
+                # a Linear because cuDNN picks a very slow kernel for the backward pass of such a convolution.
+                self.fc = torch.nn.Linear(channels[-1] * kernel_height * kernel_width, d_output)
+                self.collapse_dim = _collapsed_dimensions(is_height_collapsed, is_width_collapsed)
                 self.is_fc_over_collapse_dim = True
         else:
             self.avg_pool = None
             self.fc = torch.nn.Conv2d(channels[-1], d_output, 1)
+            self.collapse_dim = []
+            self.is_fc_over_collapse_dim = False
 
     def forward(self, x):
 
@@ -1177,17 +1228,7 @@ class ResNet2d(torch.nn.Module):
             x = self.fc(x)
             dimout = -1
         elif self.is_fc_over_collapse_dim:
-            # x is (N, C, H, W). Move the channels and the dimensions in collapse_dim to the end and flatten them,
-            # e.g. for collapse_dim == [-1], (N, C, H, W) -> (N, H, C, W) -> (N, H, C*W)
-            collapse_dim = [d % x.ndim for d in self.collapse_dim]
-            keep_dim = [d for d in (2, 3) if d not in collapse_dim]
-            x = x.permute([0] + keep_dim + [1] + collapse_dim).flatten(start_dim=1 + len(keep_dim))
-            x = self.fc(x)
-            # put the output channels back in dimension 1, and restore the collapsed dimensions with size 1,
-            # e.g. for collapse_dim == [-1], (N, H, d_output) -> (N, d_output, H) -> (N, d_output, H, 1)
-            x = torch.movedim(x, -1, 1)
-            for d in collapse_dim:
-                x = x.unsqueeze(d)
+            x = _apply_linear_layer_over_collapsed_dimensions(self.fc, x, self.collapse_dim)
             dimout = -3
         else:
             x = self.fc(x)
