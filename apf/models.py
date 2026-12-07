@@ -1,8 +1,11 @@
+import logging
 import numpy as np
 import math
 import typing
 import torch
 from apf.data import weighted_sample
+
+LOG = logging.getLogger(__name__)
 
 def CrossEntropyLossEps(eps=1e-8,**kwargs):
     ce = torch.nn.CrossEntropyLoss(**kwargs)
@@ -1323,6 +1326,18 @@ def get_output_and_attention_weights(model, inputs, mask=None, is_causal=False):
 
 
 def initialize_model(config, train_dataset, device):
+    """ Builds the model described by config, for the data in train_dataset, on device, and returns it with its
+    criterion.
+
+    Also sets torch's float32 matmul precision for the whole process from config['float32_matmul_precision']:
+    'highest' (the default) is full float32, and 'high' allows TF32 on Ampere and newer GPUs, which is much
+    faster. It is set here, and not by the training code, so that training, validation and later evaluation of
+    the model all use the same setting.
+    """
+    float32_matmul_precision = config.get('float32_matmul_precision', 'highest')
+    torch.set_float32_matmul_precision(float32_matmul_precision)
+    LOG.info(f'float32 matmul precision: {float32_matmul_precision}')
+
     # architecture arguments
     MODEL_ARGS = {
         'd_model': config['d_model'],

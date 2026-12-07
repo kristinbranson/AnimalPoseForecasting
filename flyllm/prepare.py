@@ -109,12 +109,6 @@ def init_state(config=None,seedrandom=True,res={}):
     if device.type == 'cuda':
         assert torch.cuda.is_available(), 'CUDA is not available'
 
-    # float32 matmul precision: 'highest' is full fp32 (the PyTorch default), 'high' allows TF32 on
-    # Ampere and newer GPUs, which is much faster and has a negligible effect on training
-    matmul_precision = config.get('float32_matmul_precision', 'highest')
-    torch.set_float32_matmul_precision(matmul_precision)
-    LOG.info(f'float32 matmul precision: {matmul_precision}')
-        
     res['device'] = device
     
     
