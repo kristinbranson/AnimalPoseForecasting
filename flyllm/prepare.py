@@ -405,11 +405,10 @@ def save_dataset_cache(cache_file_path, key, config_before, config, res):
         json.dump(key, f, indent=2, sort_keys=True, default=_json_default)
     LOG.info('Saved datasets to cache file')
 
-def load_dataset_cache_bang_bang(config, res, cache_file_path):
+def load_dataset_cache(config, res, cache_file_path):
     """
     Loads datasets saved by save_dataset_cache, from the file at cache_file_path, into res, and applies
-    its config changes to config. Also sets the numpy and torch RNG states to the saved ones.  The
-    `_bang_bang` in the name is to indicate that it modifies `config` and `res` in-place.
+    its config changes to config. Also sets the numpy and torch RNG states to the saved ones.
     """
     LOG.info(f'Loading datasets from cache file {cache_file_path}...')
     with open(cache_file_path, 'rb') as f:
@@ -421,7 +420,7 @@ def load_dataset_cache_bang_bang(config, res, cache_file_path):
     torch.set_rng_state(cache['rng_state']['torch'])
     LOG.info('Loaded datasets from cache file')
 
-def build_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata):
+def build_datasets(config, res, needtraindata, needvaldata, debug_uselessdata):
     """
     Builds the training and/or validation datasets with make_dataset, and stores them and their intermediate
     data in res. Building them also changes config (e.g. dataset_params, discretize_epsilon).
@@ -446,14 +445,14 @@ def build_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_usel
             make_dataset(config,'invalfile',return_all=True,debug=debug_uselessdata)
         res['dataset_params'] = res['config']['dataset_params']
 
-def generate_and_save_dataset_cache_bang_bang(config, res, cache_file_path, cachekey, needtraindata, needvaldata,
-                                              debug_uselessdata):
+def generate_and_save_dataset_cache(config, res, cache_file_path, cachekey, needtraindata, needvaldata,
+                                    debug_uselessdata):
     """
-    Builds the datasets into res and config, as build_datasets_bang_bang does, and saves them to the dataset
+    Builds the datasets into res and config, as build_datasets does, and saves them to the dataset
     cache file at cache_file_path, with key cachekey.
     """
     config_before = copy.deepcopy(config)
-    build_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata)
+    build_datasets(config, res, needtraindata, needvaldata, debug_uselessdata)
     save_dataset_cache(cache_file_path, cachekey, config_before, config, res)
 
 def init_datasets(config=None,needtraindata=True,needvaldata=True,dct_m=None,idct_m=None,debug_uselessdata=False,res={}):
@@ -495,16 +494,16 @@ def init_datasets(config=None,needtraindata=True,needvaldata=True,dct_m=None,idc
 
     cache_dir_path_maybe: str | None = dataset_cache_dir_path_maybe(config)
     if cache_dir_path_maybe is None:
-        build_datasets_bang_bang(config, res, needtraindata, needvaldata, debug_uselessdata)
+        build_datasets(config, res, needtraindata, needvaldata, debug_uselessdata)
     else:
         cache_dir_path: str = cache_dir_path_maybe
         cachekey = dataset_cache_key(config, needtraindata, needvaldata, debug_uselessdata)
         cache_file_path = dataset_cache_file_path(cache_dir_path, cachekey)
         if os.path.exists(cache_file_path):
-            load_dataset_cache_bang_bang(config, res, cache_file_path)
+            load_dataset_cache(config, res, cache_file_path)
         else:
-            generate_and_save_dataset_cache_bang_bang(config, res, cache_file_path, cachekey, needtraindata,
-                                                      needvaldata, debug_uselessdata)
+            generate_and_save_dataset_cache(config, res, cache_file_path, cachekey, needtraindata,
+                                            needvaldata, debug_uselessdata)
 
     if needtraindata:
         # create dataloader
