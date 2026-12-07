@@ -1201,8 +1201,16 @@ class ResNet2d(torch.nn.Module):
             dimout = -1
         else:
             dimout = -3
-        y = self._fc_as_linear(x) if self.avg_pool is None else None
-        x = self.fc(x) if y is None else y
+        # use the fast linear form of self.fc if it applies, and self.fc itself otherwise
+        if self.avg_pool is not None:
+            fc_output = self.fc(x)
+        else:
+            fc_output_maybe = self._fc_as_linear(x)
+            if fc_output_maybe is not None:
+                fc_output = fc_output_maybe
+            else:
+                fc_output = self.fc(x)
+        x = fc_output
         x = x.reshape(sz0[:dim] + x.shape[dimout:])
         dim_channel = len(sz0[:dim])
         x = torch.squeeze(x, self.collapse_dim)
