@@ -1130,6 +1130,8 @@ class ResNet2d(torch.nn.Module):
             if d_input is not None:
                 sz = self.layers[-1].compute_output_shape(sz[1:])
         self.collapse_dim = []
+        # whether self.fc is a linear layer over the channels and the dimensions in collapse_dim
+        self.is_fc_over_collapse_dim = False
         if single_output:
             if d_input is None:
                 self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
@@ -1142,40 +1144,14 @@ class ResNet2d(torch.nn.Module):
                     if is_d_input[i]:
                         k[i] = int(sz[i + 1])
                         self.collapse_dim.append(-2 + i)
-                self.fc = torch.nn.Conv2d(channels[-1], d_output, k, padding='valid')
+                # This is equivalent to a Conv2d with kernel size k and no padding, applied to an input whose size
+                # is k[i] along each dimension in collapse_dim. It is a Linear because cuDNN picks a very slow
+                # kernel for the backward pass of such a convolution.
+                self.fc = torch.nn.Linear(channels[-1] * k[0] * k[1], d_output)
+                self.is_fc_over_collapse_dim = True
         else:
             self.avg_pool = None
             self.fc = torch.nn.Conv2d(channels[-1], d_output, 1)
-
-    def _fc_as_linear(self, x):
-        """ Computes self.fc(x) with F.linear when self.fc is a Conv2d whose kernel spans exactly one full
-        input dimension and is 1 along the other, e.g. kernel (1, 72) on input (N, C, T, 72). cuDNN picks a
-        very slow kernel for the backward pass of such a convolution, while the equivalent matrix multiply is
-        fast. The parameters stay those of the Conv2d, so saved model files are unaffected.
-
-        Returns None if the shortcut does not apply, in which case the caller should use self.fc(x).
-        """
-        fc = self.fc
-        if not isinstance(fc, torch.nn.Conv2d) or self.collapse_dim not in ([-1], [-2]):
-            return None
-        if fc.stride != (1, 1) or fc.dilation != (1, 1) or fc.groups != 1 or fc.padding not in ('valid', (0, 0)):
-            return None
-        N, C, H, W = x.shape
-        d_out = fc.out_channels
-        if self.collapse_dim == [-1]:
-            if fc.kernel_size != (1, W):
-                return None
-            # (N, C, H, W) -> (N, H, C*W) @ (C*W, d_out) -> (N, d_out, H, 1)
-            y = torch.nn.functional.linear(x.permute(0, 2, 1, 3).reshape(N, H, C * W),
-                                           fc.weight.reshape(d_out, C * W), fc.bias)
-            return y.permute(0, 2, 1).unsqueeze(-1)
-        else:
-            if fc.kernel_size != (H, 1):
-                return None
-            # (N, C, H, W) -> (N, W, C*H) @ (C*H, d_out) -> (N, d_out, 1, W)
-            y = torch.nn.functional.linear(x.permute(0, 3, 1, 2).reshape(N, W, C * H),
-                                           fc.weight.reshape(d_out, C * H), fc.bias)
-            return y.permute(0, 2, 1).unsqueeze(-2)
 
     def forward(self, x):
 
@@ -1198,19 +1174,24 @@ class ResNet2d(torch.nn.Module):
         if self.avg_pool is not None:
             x = self.avg_pool(x)
             x = torch.flatten(x, 1)
+            x = self.fc(x)
             dimout = -1
-        else:
+        elif self.is_fc_over_collapse_dim:
+            # x is (N, C, H, W). Move the channels and the dimensions in collapse_dim to the end and flatten them,
+            # e.g. for collapse_dim == [-1], (N, C, H, W) -> (N, H, C, W) -> (N, H, C*W)
+            collapse_dim = [d % x.ndim for d in self.collapse_dim]
+            keep_dim = [d for d in (2, 3) if d not in collapse_dim]
+            x = x.permute([0] + keep_dim + [1] + collapse_dim).flatten(start_dim=1 + len(keep_dim))
+            x = self.fc(x)
+            # put the output channels back in dimension 1, and restore the collapsed dimensions with size 1,
+            # e.g. for collapse_dim == [-1], (N, H, d_output) -> (N, d_output, H) -> (N, d_output, H, 1)
+            x = torch.movedim(x, -1, 1)
+            for d in collapse_dim:
+                x = x.unsqueeze(d)
             dimout = -3
-        # use the fast linear form of self.fc if it applies, and self.fc itself otherwise
-        if self.avg_pool is not None:
-            fc_output = self.fc(x)
         else:
-            fc_output_maybe = self._fc_as_linear(x)
-            if fc_output_maybe is not None:
-                fc_output = fc_output_maybe
-            else:
-                fc_output = self.fc(x)
-        x = fc_output
+            x = self.fc(x)
+            dimout = -3
         x = x.reshape(sz0[:dim] + x.shape[dimout:])
         dim_channel = len(sz0[:dim])
         x = torch.squeeze(x, self.collapse_dim)
