@@ -13,8 +13,8 @@ from cluster.lsf import limit_threads_to_lsf_slots
 
 limit_threads_to_lsf_slots()
 
-from flyllm.prepare import (dataset_cache_dir_path_maybe, dataset_cache_file_path, dataset_cache_key, init_config,
-                            init_flyllm)
+from flyllm.cache import dataset_cache_dir_path_maybe, dataset_cache_file_path, dataset_cache_key
+from flyllm.prepare import init_config, init_flyllm
 
 LOG = logging.getLogger('build_dataset_cache')
 
