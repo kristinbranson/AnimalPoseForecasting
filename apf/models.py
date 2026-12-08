@@ -1458,13 +1458,13 @@ def compute_loss(model, dataloader, dataset, device, mask, criterion, config):
             return loss
 
 
-def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, use_autocast=False, input_gt=False):
+def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, input_gt=False, use_autocast=False):
     """ Average loss of model over all examples in dataloader, in eval mode.
 
-    use_autocast: if True, runs the model forward pass under torch.autocast with dtype bfloat16. The loss
-    itself is always computed in float32.
     input_gt: if True, passes the ground-truth discrete labels to the model (teacher forcing, for the
     flattened decoders).
+    use_autocast: if True, runs the model forward pass under torch.autocast with dtype bfloat16. The loss
+    itself is always computed in float32.
     """
     model.eval()
     with torch.no_grad():
