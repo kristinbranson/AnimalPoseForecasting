@@ -8,14 +8,18 @@ Imports nothing heavy, so it can be imported before numpy and torch (limit_threa
 they are imported).
 """
 import argparse
+import contextlib
 import copy
 import hashlib
+import json
 import os
 import re
 import shlex
 import shutil
 import subprocess
 import sys
+import time
+import traceback
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -132,25 +136,30 @@ def job_prefix(run):
 
 
 def active_jobs(run):
-    """{stage: state} of this run's queued or running jobs."""
+    """{stage: {'state', 'job_id', 'reason'}} of this run's queued or running jobs ('reason': why it is pending)."""
     prefix = job_prefix(run)
-    res = run_lsf_command(['bjobs', '-noheader', '-o', 'job_name stat', '-J', f"{prefix}_*"])
+    fields = ['jobid', 'job_name', 'stat', 'pend_reason']
+    res = run_lsf_command(['bjobs', '-noheader', '-o', ' '.join(fields) + " delimiter='|'", '-J', f"{prefix}_*"])
     if res.returncode != 0 and 'not found' not in (res.stdout + res.stderr).lower():
         raise RuntimeError(f"bjobs failed: {res.stdout}{res.stderr}")
     active = {}
     for line in res.stdout.splitlines():
-        parts = line.split()
-        if len(parts) >= 2 and parts[0].startswith(prefix + '_') and parts[1] in (
+        parts = [x.strip() for x in line.split('|')]
+        if len(parts) < 3 or not parts[1].startswith(prefix + '_') or parts[2] not in (
                 'PEND', 'RUN', 'PSUSP', 'USUSP', 'SSUSP', 'PROV', 'WAIT'):
-            stage = re.sub(r'\[\d+\]$', '', parts[0])[len(prefix) + 1:]
-            active[stage] = parts[1] if stage not in active or parts[1] == 'RUN' else active[stage]
+            continue
+        stage = re.sub(r'\[\d+\]$', '', parts[1])[len(prefix) + 1:]
+        reason = parts[3] if len(parts) > 3 and parts[3] not in ('', '-') else None
+        if stage not in active or parts[2] == 'RUN':  # an array with a running element counts as running
+            active[stage] = {'state': parts[2], 'job_id': parts[0], 'reason': reason}
     return active
 
 
-def bsub_command(run, stage, deps, resources):
+def bsub_command(run, stage, dep_job_ids, resources):
+    """The bsub command of a stage, waiting for the jobs `dep_job_ids` (by job ID: an earlier failed job with the
+    same name can then never keep it pending)."""
     r = resources[stage]
-    prefix = job_prefix(run)
-    name = f"{prefix}_{stage}"
+    name = f"{job_prefix(run)}_{stage}"
     n_jobs = r.get('n_jobs', 1) if stage == 'simulate' else 1
     array = n_jobs > 1  # every element skips the windows that are already written
     job = f"{name}[1-{n_jobs}]" if array else name
@@ -160,36 +169,99 @@ def bsub_command(run, stage, deps, resources):
         cmd += ['-q', r['queue']]
     if r.get('gpus'):
         cmd += ['-gpu', f"num={r['gpus']}"]
-    if deps:
-        cmd += ['-w', ' && '.join(f"done({prefix}_{d})" for d in deps)]
+    if dep_job_ids:
+        cmd += ['-w', ' && '.join(f"done({j})" for j in dep_job_ids)]
     inner = f"cd {shlex.quote(REPO_ROOT)} && {shlex.quote(sys.executable)} -m evaluation.scripts.evaluate" \
             f" stage {stage} {shlex.quote(run.dir)}" + (f" --shard $LSB_JOBINDEX/{n_jobs}" if array else '')
     return cmd + [inner]
 
 
+def record_job(run, stage, job_id, cmd):
+    """Adds a submitted job to the run's logs/jobs.json ({stage: [{job_id, submitted, command}, ...]})."""
+    path = run.path('logs', 'jobs.json')
+    jobs = {}
+    if os.path.exists(path):
+        with open(path) as f:
+            jobs = json.load(f)
+    jobs.setdefault(stage, []).append({'job_id': job_id, 'submitted': time.strftime('%Y-%m-%d %H:%M:%S'),
+                                       'command': shlex.join(cmd)})
+    with open(path, 'w') as f:
+        json.dump(jobs, f, indent=1)
+
+
 def submit(run, resources, dry_run=False):
-    """Submits every stage of the run that is not done, nor already queued or running, with dependencies."""
+    """Submits every stage of the run that is not done, nor already queued or running, with dependencies on the job
+    IDs of the stages it needs. Submitted jobs are recorded in the run's logs/jobs.json."""
     if not dry_run:
         print("Checking LSF for this run's jobs...", flush=True)
     active = {} if dry_run else active_jobs(run)
+    stuck = {s: a for s, a in active.items() if 'never satisfied' in (a['reason'] or '').lower()}
+    if stuck:
+        raise SystemExit("These jobs can never start, since a job they wait for failed:\n" + ''.join(
+            f"  {s}: job {a['job_id']} ({a['reason']})\n" for s, a in stuck.items()) +
+            f"Kill them (bkill {' '.join(a['job_id'] for a in stuck.values())}) and rerun this command.")
     os.makedirs(run.path('logs'), exist_ok=True)
-    pending = set()  # stages that are queued or running, or submitted now
+    job_ids = {}  # stage: job ID of the stages that are queued or running, or submitted now
     for stage in run.stages:
         if run.is_done(stage):
             print(f"  {stage:<12} done")
             continue
         if stage in active:
-            print(f"  {stage:<12} already {active[stage]}")
-            pending.add(stage)
+            print(f"  {stage:<12} already {active[stage]['state']} (job {active[stage]['job_id']})")
+            job_ids[stage] = active[stage]['job_id']
             continue
-        deps = run.unfinished_dependencies(stage, started=pending)
-        cmd = bsub_command(run, stage, deps, resources)
+        deps = run.unfinished_dependencies(stage, started=job_ids)
+        cmd = bsub_command(run, stage, [job_ids.get(d, f"<{d}>") for d in deps], resources)
         if dry_run:
             print('  ' + shlex.join(cmd))
-        else:
-            print(f"  {stage:<12} submitting...", end='', flush=True)
-            res = run_lsf_command(cmd, timeout=900)  # bsub can take minutes when LSF is busy
-            if res.returncode != 0:
-                raise RuntimeError(f"bsub failed for {stage}: {res.stdout}{res.stderr}")
-            print(f" {res.stdout.strip()}", flush=True)
-        pending.add(stage)
+            job_ids[stage] = f"<{stage}>"
+            continue
+        print(f"  {stage:<12} submitting: {shlex.join(cmd)}", flush=True)
+        res = run_lsf_command(cmd, timeout=900)  # bsub can take minutes when LSF is busy
+        match = re.search(r'Job <(\d+)>', res.stdout)
+        if res.returncode != 0 or not match:
+            raise RuntimeError(f"bsub failed for {stage} (exit code {res.returncode}): {res.stdout}{res.stderr}")
+        job_ids[stage] = match.group(1)
+        record_job(run, stage, job_ids[stage], cmd)
+        print(f"  {stage:<12} {res.stdout.strip()}", flush=True)
+
+
+class _Tee:
+    """Writes to a stream and to a file."""
+
+    def __init__(self, stream, file):
+        self.stream, self.file = stream, file
+
+    def write(self, text):
+        self.stream.write(text)
+        self.file.write(text)
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+        self.file.flush()
+
+
+@contextlib.contextmanager
+def log_output(path):
+    """Copies everything printed (stdout and stderr) to `path`, and any error that ends the block, with its
+    traceback, so a submit can be debugged after the terminal is gone."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'a') as f:
+        f.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} on {os.uname().nodename} "
+                f"(LSF job {os.environ.get('LSB_JOBID', '-')}): {shlex.join(sys.argv)}\n")
+        f.flush()
+        out, err = sys.stdout, sys.stderr
+        sys.stdout, sys.stderr = _Tee(out, f), _Tee(err, f)
+        try:
+            yield
+        except SystemExit as e:  # a message given to SystemExit is printed only after this block
+            if e.code not in (None, 0):
+                f.write(f"Exited: {e.code}\n")
+            raise
+        except BaseException:
+            f.write(traceback.format_exc())  # the terminal gets it from Python's own handler
+            raise
+        finally:
+            sys.stdout, sys.stderr = out, err
+            f.write(f"=== ended {time.strftime('%Y-%m-%d %H:%M:%S')}\n")

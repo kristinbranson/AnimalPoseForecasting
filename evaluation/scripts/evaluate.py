@@ -38,6 +38,7 @@ lsf.limit_threads_to_lsf_slots()
 os.environ.setdefault('TQDM_DISABLE', '1')
 
 import argparse  # noqa: E402
+import time  # noqa: E402
 
 from evaluation.stages import ALL_STAGES, create_run, print_status, run_local, run_stage  # noqa: E402
 
@@ -116,10 +117,14 @@ def main(argv=None):
     print(f"Run {run.dir}")
     if args.local:
         run_local(run)
+    elif args.dry_run:
+        lsf.submit(run, resources, dry_run=True)
     else:
-        lsf.submit(run, resources, args.dry_run)
-        if not args.dry_run:
-            print("\nCheck progress with the same command and --status")
+        log = run.path('logs', f"submit_{time.strftime('%Y%m%d_%H%M%S')}.log")
+        print(f"Output also saved to {log}")
+        with lsf.log_output(log):
+            lsf.submit(run, resources)
+        print("\nCheck progress with the same command and --status")
 
 
 if __name__ == '__main__':
