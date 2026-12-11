@@ -64,8 +64,11 @@ SETTINGS = {
     'classifier_set': 'r5nowingtip',  # JAABA classifiers (classifier_set below)
 }
 
-# The mask of fly-frames the paper's models were compared on, keys 'first' and 'all', shape (11, n_frames)
-DEFAULT_SHARED_FRAMES = '/groups/branson/home/eyjolfsdottire/code/AnimalPoseForecasting/misc/intersect_valid_test_frames.npy'
+# The mask of fly-frames the paper's models were compared on, keys 'first' and 'all', shape (11, n_frames): the
+# intersection of every paper model's simulated frames. (misc/intersect_valid_test_frames.npy, used before, holds only
+# the reference model's frames.)
+DEFAULT_SHARED_FRAMES = ('/groups/branson/home/eyjolfsdottire/AnimalPoseForecastingData/paper_eval/'
+                         'intersect_valid_test_frames_allmodels.npy')
 # The paper's reference model's simulated windows: a new model's window list is compared with them
 REFERENCE_SIM_DIR = ("/groups/branson/home/eyjolfsdottire/AnimalPoseForecastingData/train_data/synthetic_test/"
                      "config_fly_llm_predvel_optimalbinning_20251113_flypredvel_20251007_20251114T194024_bestepoch200")

@@ -573,14 +573,16 @@ def run_local(run):
 
 
 def print_status(run, active=None):
-    """What is done, and, given {stage: state} of a scheduler's jobs (`active`), queued or running."""
+    """What is done, and, given {stage: {'state', 'job_id', 'reason'}} of a scheduler's jobs (`active`), queued or
+    running, with the reason a job is pending."""
     active = active or {}
     print(f"Run:   {run.dir}\nCache: {run.cache_dir}\nSims:  {run.sim_dir}\n")
     for stage in run.stages:
         if run.is_done(stage):
             state = 'done'
         elif stage in active:
-            state = active[stage]
+            a = active[stage]
+            state = f"{a['state']} (job {a['job_id']})" + (f": {a['reason']}" if a.get('reason') else '')
         else:
             state = 'not done'
             logs = sorted(glob.glob(run.path('logs', f"{stage}_*.log")), key=os.path.getmtime)
@@ -589,6 +591,9 @@ def print_status(run, active=None):
         if stage == 'simulate' and not run.info['external_sim'] and run.sim_progress():
             state += " [%d/%d windows written]" % run.sim_progress()
         print(f"  {stage:<12} {state}")
+    submit_logs = sorted(glob.glob(run.path('logs', 'submit_*.log')))
+    if submit_logs:
+        print(f"\nLast submit: {submit_logs[-1]}")
     if os.path.exists(run.path('results.md')):
         print(f"\nResults: {run.path('results.md')}")
 

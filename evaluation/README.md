@@ -9,7 +9,9 @@ settings it reproduces the paper's numbers for the paper's models.
     python -m evaluation.scripts.evaluate CONFIG MODEL --dry_run  # prints the bsub commands only
 
 Running the first command again resubmits only what hasn't finished and isn't already queued or running, so it also
-resumes a run after a failure or a walltime kill. Started outside an LSF job (e.g. on a login node), each of these
+resumes a run after a failure or a walltime kill. Each submit's output, including any error, is saved in the run's `logs/submit_<time>.log`,
+and the submitted job IDs in `logs/jobs.json`; stages wait for the job IDs (not names) of the stages they need, and
+`--status` shows why a queued job is pending. Started outside an LSF job (e.g. on a login node), each of these
 commands reruns itself in a small interactive LSF job (output shown in the terminal), which checks the run and submits
 its stages, so nothing runs on the login node (`--submit_queue` sets that job's queue). Without LSF on the machine,
 that bsub is sent to the login node via ssh (evaluation/utils/lsf.py). Useful options:
