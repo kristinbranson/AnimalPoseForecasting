@@ -309,7 +309,7 @@ def load_data(
             Data can be unused because it is invalid (nans) or because it was filtered on fly type.
         scale_perfly: Scale of each unique individual in the data. (n_scales, n_individuals) float array
         useoutputmask: whether each frame's output may be used for the loss, (n_frames, n_agents) bool
-            array. Frames are excluded when the fly is not in config['output_categories'].
+            array. A frame's output is excluded when the fly is not in config['output_categories'] at the next frame.
     """
     data, scale_perfly = load_and_filter_data(
         filename,

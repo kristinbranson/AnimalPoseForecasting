@@ -557,7 +557,7 @@ def load_raw_npz_data(infile: str, debug: bool = False, n_frames_per_video: int 
     return data
 
 
-def filter_data_by_categories(data, categories, fn='isdata'):
+def filter_data_by_categories(data, categories, fn='isdata', next_frame=False):
     iscategory = np.ones(data['y'].shape[1:], dtype=bool)
     LOG.info(f'Filtering data by categories, initially {np.count_nonzero(data[fn])} frames')
     for category in categories:
@@ -573,6 +573,12 @@ def filter_data_by_categories(data, categories, fn='isdata'):
         catidx = data['categories'].index(category)
         iscategory = iscategory & (data['y'][catidx, ...] == val)
         LOG.info(f'{category}=={val} -> {np.count_nonzero(data[fn] & iscategory)} frames')
+    if next_frame:
+        # The output at frame t predicts frame t + 1, so it follows frame t + 1's categories where frame t + 1
+        # continues the track; a track's last frame has no output to predict and is left as it is
+        iscategory_next = np.ones_like(iscategory)
+        iscategory_next[:-1] = np.where(data['isstart'][1:], True, iscategory[1:])
+        iscategory = iscategory_next
     data[fn] = data[fn] & iscategory
 
 
