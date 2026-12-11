@@ -430,7 +430,10 @@ def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_n
             LOG.info(f"discrete_epsilon computation took {toc(start_time):.2f} seconds")
         nframespre = np.count_nonzero(data['isdata']&data[fn])
         nidspre = len(np.unique(data['ids'][data['isdata']&data[fn]]))
-        filter_data_by_categories(data, config['output_categories'],fn)
+        filter_data_by_categories(data, config['output_categories'],fn, next_frame=True)
+        # Recorded in the config saved with the model: models trained without this entry masked the output at
+        # frame t by frame t's categories, not frame t + 1's
+        config['output_categories_frame'] = 'next'
         nframespost = np.count_nonzero(data['isdata']&data[fn])
         nidspost = len(np.unique(data['ids'][data['isdata']&data[fn]]))
         LOG.info(f"After filtering {fn} nids {nidspre} -> {nidspost}, n agent-frames {nframespre} -> {nframespost}")

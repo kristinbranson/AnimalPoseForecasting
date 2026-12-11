@@ -53,6 +53,7 @@ import testing_utils  # puts this checkout first on sys.path; must precede the i
 import numpy as np
 
 import apf.dataset
+import apf.io
 import apf.simulation
 import experiments.flyllm as fly_experiment
 from apf.utils import modrange
@@ -211,6 +212,28 @@ def test_loader_drops_extra_keypoints():
         keypoints = fly_experiment.load_data(config, config['intrainfile'])[0]   # (n_keypoints, 2, n_frames, n_agents)
         assert keypoints.shape[0] == N_CODE_KEYPOINTS, \
             f'augment_flip={augment_flip}: loaded {keypoints.shape[0]} keypoints, expected {N_CODE_KEYPOINTS}'
+
+
+def test_output_mask_follows_the_next_frame():
+    """The loader masks the output at frame t by frame t + 1's output_categories.
+
+    Inputs: `config`. Calls `apf.io.load_and_filter_data` on the v3 test file with `output_categories`
+    ['BadTracking==0'], and checks `useoutputmask` against the same mask computed from the BadTracking
+    labels and the track starts: the output at frame t predicts frame t + 1, so it is used exactly when
+    frame t + 1 continues the track and is well tracked, or when frame t ends its track (no output to
+    mask). Also checks that the config records the rule as `output_categories_frame` 'next'.
+    """
+    config = copy.deepcopy(fly_data()['config'])
+    config['output_categories'] = ['BadTracking==0']
+    data, _ = apf.io.load_and_filter_data(config['intrainfile'], config, keypointnames=keypointnames)
+    well_tracked = data['y'][data['categories'].index('BadTracking')] == 0   # (n_frames, n_agents)
+    continues_track = ~data['isstart'][1:]                                     # (n_frames - 1, n_agents)
+    expected = np.ones(well_tracked.shape, bool)
+    expected[:-1] = np.where(continues_track, well_tracked[1:], True)
+    np.testing.assert_array_equal(data['useoutputmask'], expected)
+    # so the check above is not vacuous: some tracked outputs are masked
+    assert np.any(data['isdata'] & ~data['useoutputmask']), 'no output masked'
+    assert config['output_categories_frame'] == 'next'
 
 
 def test_pose_keypoint_round_trip():
