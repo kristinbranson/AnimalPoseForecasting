@@ -1,0 +1,12 @@
+{
+  "description": "The mouse forecasting model mouse_neck_epoch200 on MABe22: its results directory, the directory of its hidden-state cache, and the fit options every fit of it uses.",
+  "dataset": "dataset_mabe22_mouse.json",
+  "results_dir": "/nrs/branson/AnimalPoseForecasting/mabe22_group_embedding/mouse_neck_epoch200",
+  "hidden_states": "hidden_states",
+  "label_ridge": 0.1,
+  "rounds": 5,
+  "max_iter": 200,
+  "clip_series_paddings": ["within_clip"],
+  "window_half": 75,
+  "clip_series_step": 50
+}

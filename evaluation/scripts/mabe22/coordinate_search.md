@@ -6,9 +6,10 @@ per frame for the whole group (at most 256 numbers for all flies), read out by l
 This file describes a search over every option of the embedding fit.
 
 Directory: `$RESULTS_DIR/coordinate_search/` ([Paths](#paths)).
-Script: `coordinate_search.py`, in this folder (with `search_config.json` and the job runners of
-`evaluation/utils/job_runners.py`). Tables: below, with every fit's scores in [All fits](#all-fits); every cycle of
-every descent, in `coordinate_search/search_log.md`. More: [Where results are](#where-results-are).
+Script: `coordinate_search.py`, in this directory (with the config files in `configs/` and the job runners of
+`evaluation/utils/job_runners.py`). Tables: below, with every fit's scores in
+[All results from coordinate search](#all-results-from-coordinate-search); every cycle of every descent, in
+`coordinate_search/search_log.md`. More: [Results locations](#results-locations).
 
 ## Result
 
@@ -48,7 +49,7 @@ fitted mappings to (`--fit_dir`), and MAPPING_DIR is one fitted mapping's direct
 
 Short definitions of the terms used in this file. 
 
-### Terms: data
+### Data
 
 - **Clip**: from one video of a group of up to 11 flies, 4,500 frames long (also called a sequence).
 - **UserTrain**: 426 clips released to challenge participants with only 3 labels, each also one of the 50 tasks:
@@ -61,7 +62,7 @@ Short definitions of the terms used in this file.
   tables: Fly type (11 tasks), Stim. control (10), Stim. aggr. (15), Line category (7), Male/female (1, per fly) and
   Manual (6, per fly).
 
-### Terms: embedding
+### Embedding
 
 - **Hidden state, layer N**: the forecasting model is a transformer with 10 layers (blocks). A fly's hidden state at a
   frame is the output of layer N for that fly at that frame: 256 numbers, computed from the fly's frames up to that
@@ -90,10 +91,10 @@ Short definitions of the terms used in this file.
 - **Label term, lambda**: the label term measures how badly linear heads on the embedding predict UserTrain's 3
   labels; lambda is its weight in the loss, between 0 and 1. Lambda 0 leaves the label term out.
 - **Group weight**: in the F, W and S terms, the weight of the group-mean reconstruction terms; the deviation component's terms get 1 minus it. At lambda = 0 with the M weight = 0 it does not change the fit, since the per-fly and shared dimension optimizations can then be optimized independently.
-- **Setting**: one combination of these parameters, fit once; its folder name lists them, e.g.
+- **Setting**: one combination of these parameters, fit once; its directory name lists them, e.g.
   `shared136_perfly12_lambda0.5_win15_clipmean_rec0.4-0.2-0.4-0`.
 
-### Terms: scores
+### Score terms
 
 - **Probe, evaluator seeds**: a probe is a linear classifier for one task, trained on SubmissionTrain's embeddings and
   scored on Test 1 or Test 2. The evaluator trains every probe three times, with seeds 42, 43 and 44; each seed holds
@@ -112,7 +113,7 @@ Short definitions of the terms used in this file.
   Permutation-augmented: each slot's probe is trained on every slot's labeled frames, with the flies shuffled among
   the slots, so it learns from every fly. The search does not use it; it is quoted once below. More: [Scores](#scores)
 
-### Terms: search
+### Search
 
 - **Descent**: one run of coordinate descent from its own starting setting. There are three, A, B and C.
 - **Cycle**: one step of a descent: every one-parameter change of the descent's current setting is fit, and the
@@ -121,20 +122,21 @@ Short definitions of the terms used in this file.
 - **Combined setting**: when several parameters can each improve the current setting, the setting with all of them
   changed at once.
 
-## What we tried
+## Coordinate search
 
-How the search was set up:
-- every fit minimizes the [loss](#loss) for its setting's parameters (table below);
-- each fit is scored once by the evaluator's [probes](#terms-scores), on [Test 1](#terms-data), with the
-  [official score](#scores) ([Avg. F1](#terms-scores) over 49 tasks);
-- [Test 2](#terms-data) is scored once, for the best [end point](#terms-search).
+- During coordinate search, we iteratively try different hyperparameter settings. 
+- Given hyperparameters, we [optimize](#optimization) the projection matrices to minimize the [loss](#loss)
+- This is then scored once by the evaluator's [probes](#score-terms), on [Test 1](#data), with the
+  [official score](#scores) ([Avg. F1](#score-terms) over 49 tasks);
+- Next hyperparameters searched are chosen based on score improvements.
+- [Test 2](#data) is scored once, for the best [end point](#search).
 
-Parameters tested (each varied one at a time from a descent's current setting):
+From the descent's current setting, we vary each parameter one at a time within the following values:
 
 | parameter | values tested |
 |---|---|
-| transformer [layer](#terms-embedding) of the hidden states | 3, 4, 5, 6, 7, 8, 9 |
-| input [filter bank](#terms-embedding) | `win1`, `win15`, `win1_seqbumps150`, `win1_clipmean`, `win15_clipmean`, `win1_seqbumps150_clipmean` |
+| transformer [layer](#embedding) of the hidden states | 3, 4, 5, 6, 7, 8, 9 |
+| input [filter bank](#embedding) | `win1`, `win15`, `win1_seqbumps150`, `win1_clipmean`, `win15_clipmean`, `win1_seqbumps150_clipmean` |
 | weight of [same frame](#loss) (F) | 0, 0.5, 1, 2 |
 | weight of [window of offsets](#loss) -150,...,0,...,150 frames (W) | 0, 0.5, 1, 2 |
 | weight of [long-range offsets](#loss) (S) | 0, 0.5, 1, 2 |
@@ -146,7 +148,7 @@ Parameters tested (each varied one at a time from a descent's current setting):
 F, W, S and M are varied as relative weights, each on its own; the fit uses F / (F + W + S + M), and likewise for the
 others, so the four sum to 1. For example, F 1, W 0.5, S 1, M 0 is fit as rec 0.4-0.2-0.4-0.
 
-The three [descents](#terms-search) start from [settings](#terms-embedding) spread over this space, all with equal reconstruction weights (F = W = S = M =
+The three [descents](#search) start from [settings](#embedding) spread over this space, all with equal reconstruction weights (F = W = S = M =
 1, fit as rec 0.25-0.25-0.25-0.25) and group weight 0.5:
 
 | descent | layer | inputs | shared | per fly | lambda | rec F-W-S-M | group weight | official Avg. F1, Test 1 |
@@ -155,30 +157,29 @@ The three [descents](#terms-search) start from [settings](#terms-embedding) spre
 | B | 4 | win15 | 176 | 8 | 0 | 0.25-0.25-0.25-0.25 | 0.5 | .508 |
 | C | 8 | win1_clipmean | 96 | 16 | 0.9 | 0.25-0.25-0.25-0.25 | 0.5 | .505 |
 
-How a descent moves:
-- In each [cycle](#terms-search), every one-parameter change of the descent's current setting is fit at once (up to 33 fits).
+- In each [cycle](#search), every one-parameter change of the descent's current setting is fit at once (up to 33 fits).
 - A parameter can move if its best value beats the current setting by more than a margin of .005.
 - If only one parameter can move, it moves. If several can, one more setting is fit, with all of them changed at
-  once (the [combined setting](#terms-search)). The descent takes it if it beats the best single change; otherwise it
+  once (the [combined setting](#search)). The descent takes it if it beats the best single change; otherwise it
   makes only the best single change. So each cycle takes the better of a Jacobi-style step (every improving parameter
   at once) and a greedy step (the best single parameter).
 - A descent stops when a cycle moves nothing (or after 6 cycles). Results are memorized so that a fit that two descents need is fit once.
 
-## What we concluded
+## Coordinate search results
 
-All conclusions are on the [official score](#scores), [Test 1](#terms-data) with the challenge's
-[evaluator seeds](#terms-scores) 42-44, unless [Test 2](#terms-data) is named.
+All conclusions are on the [official score](#scores), [Test 1](#data) with the challenge's
+[evaluator seeds](#score-terms) 42-44, unless [Test 2](#data) is named.
 
 The search made 308 fits, and none failed. Every descent stopped because no one-parameter change gained more than .005:
 A after 3 cycles, B after 3 and C after 4.
 
-Descent A's [end point](#terms-search) is the search's best: layer 6, inputs `win15_clipmean`, 136 shared + 12 per
+Descent A's [end point](#search) is the search's best: layer 6, inputs `win15_clipmean`, 136 shared + 12 per
 fly, lambda 0.5, rec 0.4-0.2-0.4-0 (F 1, W 0.5, S 1, M 0 before normalizing) and group weight 0.5. It scores .565 on
 Test 1 and .520 on Test 2.
 
 It was chosen as the best of 308 fits on Test 1, so its Test 1 score is biased upward, and Test 2 is the fair measure
 of it. The fall from Test 1 to Test 2 (.045) is mostly in Stim. aggr. (.567 to .446) and
-[Fly type](#terms-data) (.657 to .600); Line category rises (.726 to .757).
+[Fly type](#data) (.657 to .600); Line category rises (.726 to .757).
 
 Descents B and C end at nearly the same setting: layer 8, `win15` (no clip mean in the inputs), 56 shared + 20 per fly,
 rec 0-0.333-0.333-0.333. They differ only in lambda (0 and 0.25) and score .548 and .546, .017 below A. These end
@@ -193,7 +194,7 @@ The changes that mattered most along the way:
 - **Lambda changes little** near every end point: .557-.565 over lambda 0 to 0.9 at A's, .544-.548 at B's and C's.
 - **The best layer depends on the other parameters.** A stays at layer 6, with 7 close (.561). B and C stay at layer 8,
   with 9 next (.537 and .538).
-- **Changing several parameters at once often lost.** Of the 7 [combined settings](#terms-search), 4 scored below the best single change. In A's first cycle, 8 parameters could each improve the start, but all 8 changed together scored .538, below the .554 of M alone.
+- **Changing several parameters at once often lost.** Of the 7 [combined settings](#search), 4 scored below the best single change. In A's first cycle, 8 parameters could each improve the start, but all 8 changed together scored .538, below the .554 of M alone.
 
 The highest-scoring fit of the search is A's end point with group weight 0.75 (.566). It beats the end point by .002,
 less than the margin, so A did not move to it.
@@ -229,7 +230,7 @@ current setting by more than .005, with that value's score):
 | Test 1 | 6 | 136 | 12 | 0.5 | win15_clipmean | 0.4-0.2-0.4-0 | 0.5 | .657 | .509 | .567 | .726 | .897 | .253 | .565 |
 | Test 2 | 6 | 136 | 12 | 0.5 | win15_clipmean | 0.4-0.2-0.4-0 | 0.5 | .600 | .515 | .446 | .757 | .890 | .242 | .520 |
 
-On the [tuned OR pooled permutation-augmented score](#terms-scores), not used by the search, it scores .579 on Test 1
+On the [tuned OR pooled permutation-augmented score](#score-terms), not used by the search, it scores .579 on Test 1
 and .541 on Test 2.
 
 **One-parameter changes around the search's best** (A's last cycle; official Avg. F1 on Test 1). The end point
@@ -262,10 +263,10 @@ Tables list each setting's parameters as columns:
 | group weight | $\omega_s$, the group-mean component's weight in the same-frame, nearby-frames and long-range terms; the deviation component's is $1 - \omega_s$. It changes the fit only at lambda > 0 or with a clip group mean weight; elsewhere the two components are separate problems. |
 | optim | closed form: the solution from UserTrain statistics alone (where the fit starts); L-BFGS: that solution refined by L-BFGS on the exact loss. More: [Optimization](#optimization) |
 
-Folder names: `shared<S>_perfly<m>_lambda<lambda>_<inputs>_rec<F-W-S-M>[_group<w_s>]`, e.g.
+Directory names: `shared<S>_perfly<m>_lambda<lambda>_<inputs>_rec<F-W-S-M>[_group<w_s>]`, e.g.
 `shared136_perfly12_lambda0.5_win15_clipmean_rec0.4-0.2-0.4-0` (group weight 0.5, the default, is not in the
 name) or `shared56_perfly20_lambda0.25_win15_rec0-0.333-0.333-0.333_group0.75`.
-Setting folder names do not include the layer: the search keeps one folder per layer (`layer03/` ...
+Setting directory names do not include the layer: the search keeps one directory per layer (`layer03/` ...
 `layer09/`).
 
 The loss that lambda, rec F-W-S-M and the group weight weight is written out in [Loss](#loss).
@@ -430,7 +431,7 @@ the group-mean component only, with weight 1), and
   $$L_{\mathrm{agg}}(x, y_{\mathrm{agg}}; W, D_{\mathrm{agg}}) = \frac{1}{\sum_{t} w_{\mathrm{agg},t}} \sum_{t} w_{\mathrm{agg},t} \big(y_{\mathrm{agg},t} - D_{\mathrm{agg}} W_{\mathrm{agg}}^\top (x_{\mathrm{agg},t} - \bar x_{\mathrm{agg}})\big)^2 + \gamma_{\mathrm{agg}} \lVert D_{\mathrm{agg}} W_{\mathrm{agg}}^\top \rVert^2$$
 
 $T_{\mathrm{interior}} = T - 2 r_{window}$ is the number of source frames per clip of the lag terms. The long-range
-offsets are every $\Delta = 100$th offset (`CLIP_SERIES_STEP`) that fits in the clip,
+offsets are every $\Delta$-th offset ($\Delta$ = `clip_series_step`, 100 here) that fits in the clip,
 $\mathcal{T}_{series} = \{\pm \Delta, \pm 2\Delta, \dots, \pm 44\Delta\}$ (88 offsets, up to 4400 frames), and offset
 $\tau$'s source frames are those whose target frame is also in the clip,
 $F_\tau = \{t : 1 \le t \le T,\ 1 \le t + \tau \le T\}$, $T - |\tau|$ frames per clip. The normalizers are each component's
@@ -533,8 +534,8 @@ penalty, so it is slightly below the plain in-sample $R^2$. At $\lambda = 0$ the
 
 The code is in `$REPO_DIR/evaluation/scripts/mabe22/`, except the job runners (`evaluation/utils/job_runners.py`) and
 the test (`tests/mabe22/test_group_embedding.py`). Run the scripts from `$REPO_DIR` as modules, for example
-`python -m evaluation.scripts.mabe22.coordinate_search`. Commands are in [How to run](#how-to-run), and the math in
-[Method](#method).
+`python -m evaluation.scripts.mabe22.coordinate_search`. Commands are in [How to run](#how-to-run), the config files in
+[Config files](#config-files), and the math in [Method](#method).
 
 ### Files
 
@@ -556,18 +557,18 @@ the test (`tests/mabe22/test_group_embedding.py`). Run the scripts from `$REPO_D
   Common functions are imported from here by other scripts.
 
 **3. Search over settings**
-- `coordinate_search.py` performs a coordinate descent search: it decides which settings to fit, starts their fits, reads their scores and writes `search_log.md` ([The search driver](#the-search-driver)).
+- `coordinate_search.py` performs a coordinate descent search: it decides which settings to fit, starts their fits, reads their scores and writes `search_log.md` ([Coordinate search code](#coordinate-search-code)).
 - `evaluation/utils/job_runners.py` starts jobs and reports which are still running, either on the cluster (LSF) or
   as processes on this machine's GPUs ([Running jobs](#running-jobs)). `coordinate_search.py` uses it.
-- `search_config.json` holds the paths and machine settings that `coordinate_search.py` uses: the hidden-states
-  folder, the search's results folder, statistics to reuse, and each job runner's settings.
+- `configs/`: the dataset, run and search config files ([Config files](#config-files)).
 
 **4. Look at the results**
 - `analysis.py` makes tables from saved evaluations:
   - `settings EVAL_DIR ...`: one table per score, with a row per evaluated setting and its parameters and category
     scores as columns; `--compact` makes one table with only the Avg. F1 of the main scores. A `layer` column is
     added when the evaluations' layers differ;
-  - `per_task EVAL_DIR ...`: every task's score for a few settings.
+  - `per_task EVAL_DIR ... --config RUN_FILE`: every task's score for a few settings, grouped by the dataset's
+    categories.
 
 **5. Test**
 - `tests/mabe22/test_group_embedding.py` checks the statistics and the loss against brute-force least squares on
@@ -580,8 +581,9 @@ What happens, in order, starting from the files of step 0. Step 1 is `evaluation
 step 8, after steps 2, 3 and 7 for a fitted mapping (`--mapping`).
 
 - `run_fit` (the `fit` subcommand) runs the steps bellow for a grid of settings:
-  - `check_saved_stats` stops it before anything is computed if FIT_DIR holds statistics of another layer or of
-    another `STATS_VERSION`;
+  - `check_saved_stats` stops it before anything is computed if FIT_DIR holds statistics that `saved_stats_problem`
+    refuses: of another layer, format version (`STATS_FORMAT_VERSION`), bank, `window_half` or
+    `clip_series_step`;
   - it loads the hidden states (step 2), and, for each filter bank, gets the statistics (`bank_statistics`, step 4)
     and drops the directions in which the inputs almost do not vary (`drop_nonvarying_directions`, step 5);
   - for each setting of the grid (`parse_weighting` reads each `--weightings` value), `fit_and_evaluate_setting`
@@ -610,8 +612,8 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
 - `read_cache` reads one data file's cache of one layer (`rows.npz` and `layer_XX.npy`), as float32.
 - `format_cache` places the cached states in an array of `(frames, n_agents, d_hidden)` float32, where `n_agents` is the number of agent slots (11 for flies) and `d_hidden` the hidden-state size (256 for this model). The frames are in the data file's order, the clips one after another, so `frames = n_clips * clip_length` (`clip_length = 4,500` for flies). It also records which `(frame, slot)` has a cached state (`cached`), and stops with an error if a cached state is not a finite number.
 - `load_hidden_states` loads the given data files: SubmissionTrain, Test 1 and Test 2 for every run, and UserTrain only when the statistics (step 4) are computed. It returns one dict per data file and keeps the result of its last call in memory, read-only (about 27 GB for SubmissionTrain, Test 1 and Test 2 of the flies), so that all the settings of one run use one load.
-- `load_data_file_hidden_states` loads one data file (`read_cache`, `format_cache`) and fills it (`fill_hidden_states`). It returns the data file as a dict: `hidden`, the filled states; `fly_in_clip`, whether each slot has a fly in the frame's clip; `cached`, whether each entry is a cached state rather than a filled one; and `sequence_ids`, the challenge's id of each clip.
-- `fill_hidden_states` fills the `(frame, slot)` entries without a cached state, with the state of the nearest frame of the same slot and clip that has one, which it finds with `nearest_cached_frames` (ties go to the earlier frame). A slot with no cached state anywhere in the clip has no fly in that clip (`fly_in_clip` is False there): it is left out of the group mean, and its deviation (and its block of the embedding) is zero.
+- `load_data_file_hidden_states` loads one data file (`read_cache`, `format_cache`) and fills it (`fill_hidden_states`). It returns the data file as a dict: `hidden`, the filled states; `animal_in_clip`, whether each slot has an animal in the frame's clip; `cached`, whether each entry is a cached state rather than a filled one; and `sequence_ids`, the challenge's id of each clip.
+- `fill_hidden_states` fills the `(frame, slot)` entries without a cached state, with the state of the nearest frame of the same slot and clip that has one, which it finds with `nearest_cached_frames` (ties go to the earlier frame). A slot with no cached state anywhere in the clip has no fly in that clip (`animal_in_clip` is False there): it is left out of the group mean, and its deviation (and its block of the embedding) is zero.
 
 **3. Compute embedding inputs**, in `group_embedding.py`:
 - `group_mean_and_deviations` computes, at each of the frames it is given (one clip's, from `clip_group_mean_and_deviations` or `overall_group_mean`), the group mean (the mean hidden state of the agents present) and each agent's deviation from it, zero for absent agents.
@@ -619,7 +621,7 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
 - `clip_group_mean_and_deviations` makes one clip's input sequences with `group_mean_and_deviations`:
   - the population series: the group mean at each frame, minus the overall group mean;
   - one deviation series per agent present: its deviation from the group mean.
-- `bank_inputs` produces a bank's filters from its name (names in `BANKS`: `win1`, `win15`, `win1_seqbumps150`, each with or without `_clipmean`). `filter_bank` lists each fixed filter as offsets and weights: its output at frame t is the weighted sum of the series at frames t + offset. `bank_kernel` arranges the filters as one array, and the `_clipmean` suffix adds the clip-mean filter, whose output at every frame is the series' mean over the clip.
+- `bank_inputs` produces a bank's filters from its name, which `parse_bank_name` reads as `win<W>[_seqbumps<R>][_clipmean]` (here `win1`, `win15`, `win1_seqbumps150`, each with or without `_clipmean`; [Config files](#config-files)). `filter_bank` lists each fixed filter as offsets and weights: its output at frame t is the weighted sum of the series at frames t + offset. `bank_kernel` arranges the filters as one array, and the `_clipmean` suffix adds the clip-mean filter, whose output at every frame is the series' mean over the clip.
 - `filtered_inputs` passes a batch of clips' input sequences through the filters, with zeros beyond each clip's ends, and appends the clip mean if the bank has it. The result is the embedding's inputs: B × d_hidden numbers per frame of each series, for B filters (4,096 total dimensions for win15_clipmean, with B = 16 and d_hidden = 256).
 
 **4. Compute statistics used for optimization**, in `group_embedding.py`:
@@ -677,7 +679,7 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
   The statistics form one nested dict, `stats`. `stats['eval']` holds SubmissionTrain/Test's reconstruction
   statistics and `stats['user']` UserTrain's: the group-mean terms' in `stats[<data>]['population'][<key>]`, the
   per-fly terms' in `stats[<data>]['deviation'][<key>]`, with `<key>` as in the table below. `stats['version']`
-  holds `STATS_VERSION`, so that saved statistics can be checked against the code, and
+  holds `STATS_FORMAT_VERSION`, so that saved statistics can be checked against the code, and
   `stats[<data>]['population_mean']` is the data's overall group mean: SubmissionTrain/Test's is saved with the
   mapping (step 6), and UserTrain's centers its inputs for `label_moments`.
 
@@ -698,7 +700,7 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
   - For UserTrain (`stats['user']`), whose averages only the closed-form start uses, `G_series`, `A_series`, `E_series`
     and `E_total` are left out.
 
-- `bank_statistics` calls `compute_stats` then stores them in FIT_DIR as `stats_<bank>.npz`, one array per statistic, under its path in the dictionary joined by '/' (`flatten_stats`, e.g. `eval/population/sigma`; `unflatten_stats` rebuilds the nested dictionary when the file is read), and `stats_<bank>.json` (bank, statistics version, long-range offsets, numbers of series and labeled frames, layer, hidden-states directory), each written to a temporary file and then renamed, so that a half-written file is never read. Computing them takes about 18 minutes for win15_clipmean on an A100. Later runs with the same FIT_DIR read them instead; `check_saved_stats` stops `fit` before anything is computed if they are of another layer or of another `STATS_VERSION`.
+- `bank_statistics` calls `compute_stats` then stores them in FIT_DIR as `stats_<bank>.npz`, one array per statistic, under its path in the dictionary joined by '/' (`flatten_stats`, e.g. `eval/population/sigma`; `unflatten_stats` rebuilds the nested dictionary when the file is read), and `stats_<bank>.json` (bank and its filters' definition, statistics format version, clip length, `window_half`, `clip_series_step` and the long-range offsets, numbers of series and labeled frames, released label names, layer, hidden-states directory), each written to a temporary file and then renamed, so that a half-written file is never read. Computing them takes about 18 minutes for win15_clipmean on an A100. Later runs with the same FIT_DIR read them instead; `check_saved_stats` stops `fit` before anything is computed if `saved_stats_problem` refuses them.
 - `data_file_clips` lists the clips of each data file for `reconstruction_moments` and `overall_group_mean`: all of them, or a given subset.
 - `released_labels` reads the labels released for UserTrain (`RELEASE`), in UserTrain's frame order: 0/1, NaN where
   unlabeled.
@@ -742,7 +744,7 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
 - `setting_name` builds the name of the setting's directory, `FIT_DIR/<setting name>/`, from its parameters
   ([Parameters and names](#parameters-and-names); a fit with the zero-padded version of the distant-frames terms
   also gets `_zeropadded`). The coordinate search finds a setting's directory with the same function.
-  `evaluation_folder_name` builds the name of an evaluation's directory inside it (`eval_test1` for Test 1). The
+  `evaluation_dir_name` builds the name of an evaluation's directory inside it (`eval_test1` for Test 1). The
   setting's directory holds:
   - `maps.npz`, the mapping's linear projections, which are everything needed to embed any frame:
     `population_mean`, the overall group mean (d_hidden); `population_directions`, the group-mean projection $W_s$
@@ -753,19 +755,19 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
   - `eval_test1/`: its scores on Test 1 (step 8).
 
 **7. Embed the input data**, in `group_embedding.py`:
-- `embed` computes the embedding of every frame of each data file, `N_DIMS` numbers per frame (256 for flies), a
+- `embed` computes the embedding of every frame of each data file, the dataset's `embedding_dims` numbers per frame (256 for flies), a
   batch of `CLIP_BATCH` clips at a time:
   - the first $S$ dims: the group mean's filtered input times the group-mean projection $W_s$;
-  - then `N_BLOCKS` blocks of $m$ dims, one per agent slot (slots 0-9 of the 11 fly slots): the slot's filtered
+  - then `n_blocks` (the dataset's `n_slots` - 1) blocks of $m$ dims, one per agent slot (slots 0-9 of the 11 fly slots): the slot's filtered
     deviation input times the per-agent projection $W_f$, and 0 for a slot without an agent in the clip.
 
   The last slot gets no block: it would equal minus the sum of the others, since the deviations sum to zero over
-  the agents present. `embed` stops with an error unless the data has `N_BLOCKS` + 1 slots.
+  the agents present. `embed` stops with an error unless the data has the dataset's `n_slots` slots. With $m = 0$ (mice) the embedding is the $S$ group-mean dims alone.
 - `project_and_filter` computes a filtered input times a projection without forming the filtered input: it projects
   the series onto each filter's block of the projection first, and then filters the projected series. The result is
   the same, with less computation.
 - `challenge_frames` reads the challenge's frame axis from the labels file: where each clip's frames are in a
-  submission. `assemble` places each data file's embedding on it, in one array of (frames, `N_DIMS`), and stops with an error, naming them, if any of the challenge's clips has no embedding.
+  submission. `assemble` places each data file's embedding on it, in one array of (frames, `embedding_dims`), and stops with an error, naming them, if any of the challenge's clips has no embedding.
 - `mapping_embedding` does steps 2, 3 and 7 for a saved mapping, for `score --mapping`: it reads the bank, layer
   and hidden-states directory from the mapping's `summary.json` and the projections from its `maps.npz` (`score
   --hidden_states` reads the hidden states from another directory).
@@ -797,70 +799,169 @@ The hidden states for each data file are saved in their own directory, `$RESULTS
   `summary.json` and returns a function (`block_permute`) that moves agents between slots in the embedding.
   `augmented_rows` lists each slot's training rows, with the agents rearranged so that the labeled agent is in that
   slot, and `augmented_features` computes their embeddings when the probe needs them.
-- `column_averages` averages the task scores into the category columns and Avg. F1, leaving out the species'
+- `column_averages` averages the task scores into the category columns and Avg. F1, leaving out the dataset's
   `excluded_from_averages` (`male71G01_femaleBDP` for flies). `print_table` prints them.
 - In `summary.json`, `columns` holds the official score's column averages (e.g. `['test1']['Avg. F1']`),
   `columns<suffix>` each other score version's (suffixes in [Scores](#scores)), and `per_task<suffix>` every task's
   score. `column_average` reads one column average of one score version from a summary, and `SCORE_VERSIONS` gives
   the suffixes of the official score and of the two tuned scores the tables compare.
 
-### The search driver
+### Coordinate search code
 
 `coordinate_search.py` keeps no state of its own besides files on disk: the fits, `attempts.json` (the jobs started
 for each fit and each Test 2 evaluation) and `search_rules.json`. Each run replays every descent from the saved scores, so it can be stopped and rerun at any time.
-- Constants at the top: `VALUES` (each parameter's values), `STARTS` (the three starting settings), `MARGIN`,
-  `MAX_CYCLES`, `MAX_ATTEMPTS` (a fit or Test 2 evaluation whose job has been started this many times without a score is left out), `DEFAULT_MAX_FITS`, `JOB_TIME_LIMIT_MINUTES`, and `PARAMETER_FORMATS` (each parameter's `fit` option and its text in the log). The letters F, W, S, M of the reconstruction weights come from `group_embedding.TARGET_LETTERS`.
-- `check_search_rules` writes `VALUES`, `STARTS`, `MARGIN`, `MAX_CYCLES` and `MAX_ATTEMPTS` to `search_rules.json` on the first run that is not a dry run, and stops any later run whose rules differ, since replaying the descents is only valid with the rules they ran with.
+- `read_search_config` reads the search config, the run config it names and that one's dataset config, makes the
+  search's directories absolute, and checks the search's values and starts (`check_search_values`). The search config
+  holds each parameter's values, the starting settings, the margin, `max_cycles`, `max_attempts` (a fit or Test 2
+  evaluation whose job has been started this many times without a score is left out), `max_fits` and the jobs' time
+  limits ([Config files](#config-files)).
+- Constants at the top: `PARAMETER_FORMATS` (each parameter's `fit` option and its text in the log), and the keys a
+  search config may have. The letters F, W, S, M of the reconstruction weights come from
+  `group_embedding.TARGET_LETTERS`.
+- `check_search_rules` writes the config's values, starts, margin, `max_cycles` and `max_attempts` (`RULE_KEYS`) to `search_rules.json` on the first run that is not a dry run, and stops any later run whose rules differ, since replaying the descents is only valid with the rules they ran with.
 - `search_lock` holds `search.lock` during each pass of a run that is not a dry run, so that two runs (for example a `--watch` loop and a run started by hand) never start jobs at the same time; `take_over_stale_lock` removes a lock whose run is gone.
 - `Search`: one run's view of the search's files and its runner.
-  - `setting_folder` gives a setting's folder (`layerNN/` plus `group_embedding.setting_name`), and `score` reads its
+  - `setting_dir` gives a setting's directory (`layerNN/` plus `group_embedding.setting_name`), and `score` reads its
     official Avg. F1 (`group_embedding.column_average`; None if it is not scored yet, or if its `summary.json` is
     being written).
   - `job_name` names a setting's jobs (`cs_fit_l<layer>_<setting name>`, `cs_test2_l<layer>_<setting name>`), and
     `parse_job_name` reads such a name (the setting part with `group_embedding.parse_setting_name`).
   - `pending` says whether a fit is still to come, and `failed` whether a fit or a Test 2 evaluation has used up its attempts.
   - `start_fit` and `start_test2` start jobs through `start`, which counts their attempts in `attempts.json`
-    (`attempts_key`), and logs a job that could not be submitted instead of stopping the run. Fits respect
+    (`attempts_key`), and logs a job that could not be submitted instead of stopping the run. Every job gets the
+    run config (`group_embedding.py --config`) and the setting's values on the command line. Fits respect
     `--max_fits` (`fits_started`).
   - `start_fits` starts the fits that are due (`due`: still to come and not running): for a (layer, input filter bank) without statistics, only one fit
-    starts, which computes them, and the others wait for a later run. `link_stats` links statistics listed in
-    `search_config.json` ("reusable_stats") instead of computing them, after `reusable_stats_problem` checks that
-    their layer and statistics version match.
-- `variations`: every one-parameter change of a setting, leaving out weightings with all four weights 0
-  (`has_nonzero_reconstruction_weight`), and the group weight where it cannot change the fit
-  (`group_embedding.group_weight_matters`).
-- `descend`: replays one descent cycle by cycle from the saved scores, as in [What we tried](#what-we-tried) (each
+    starts, which computes them, and the others wait for a later run. `link_stats` links statistics listed in the
+    search config ("reusable_stats") instead of computing them, after `group_embedding.saved_stats_problem` checks
+    that `fit` would accept them (their layer, format version, timescales and bank).
+- `variations`: every one-parameter change of a setting, leaving out the parameters with one value (fixed), weightings
+  with all four weights 0 (`has_nonzero_reconstruction_weight`), and the group weight where it cannot change the fit
+  (`group_embedding.group_weight_matters`). `describe` writes a setting's varied parameters for the log; the log's
+  header lists the fixed ones once.
+- `descend`: replays one descent cycle by cycle from the saved scores, as in [Coordinate search](#coordinate-search) (each
   cycle's one-parameter changes and their scores: `parameter_moves`): if a
   cycle's fits (or its combined setting) are not all scored, it starts what is due and stops there. Returns the log
   lines, the descent's setting and whether it is done.
 - `run_once`: one run: every descent, then, once all have stopped, `evaluate_winner` picks the best end point and
-  starts its Test 2 evaluation (`group_embedding.py score --mapping ... --test_sets test2`). Writes `search_log.md`.
+  starts its Test 2 evaluation (`group_embedding.py score --config <run config> --mapping ... --test_sets test2`).
+  Writes `search_log.md`.
 - `main`: the command line; `--watch MINUTES` repeats `run_once` until the search is done or the cap is reached.
 
 ### Running jobs
 
 `evaluation/utils/job_runners.py` starts named jobs, each with one GPU, and lists those still queued or running.
-Every runner is a `JobRunner`, the base class that holds what all runners share (the folder the jobs run in, the
-folder of their logs, the launcher, and `dry_run`) and declares the two methods each kind of runner defines. A runner
+Every runner is a `JobRunner`, the base class that holds what all runners share (the directory the jobs run in, the
+directory of their logs, the launcher, and `dry_run`) and declares the two methods each kind of runner defines. A runner
 knows nothing about the work:
 - `active` returns the names of the jobs still queued or running. It stops with an error if it cannot tell (for
   example when `bjobs` fails), rather than report that nothing is running.
 - `submit(name, script, arguments, minutes)` starts a job that runs the launcher with the script and its arguments,
   and raises `SubmissionError` if the job could not be started. In a dry run it prints the job's command instead.
 
-There are two kinds of runner, and `make_runner` builds one from `search_config.json` ("runners"):
+There are two kinds of runner, and `make_runner` builds one from the search config's "runners":
 - `LSFRunner` submits each job with `bsub` and lists the jobs with `bjobs`, both through `evaluation/utils/lsf.py`,
   which `evaluation/scripts/evaluate.py` also uses: on this machine if LSF is installed, otherwise over ssh to the
   login node (`login_host`), with a time limit on each command. Successive jobs rotate over the configured queues.
   `active` lists all of the user's LSF jobs, not only the search's.
 - `LocalRunner` starts each job as a background process on this machine, at most one per GPU, and keeps each job's
-  process id and start time in a state folder, so that a later run of `coordinate_search.py` sees which jobs are
-  still running. A dry run reads the state folder but changes nothing in it.
+  process id and start time in a state directory, so that a later run of `coordinate_search.py` sees which jobs are
+  still running. A dry run reads the state directory but changes nothing in it.
 
-The search's jobs run `group_embedding.py` as a module, from `$REPO_DIR`: the LSF runner's launcher is `$PYTHON -m`,
-and the local runner's is `python -m`. In an LSF job, `group_embedding.py` limits the math libraries' threads to the
-job's slots before it imports numpy and torch (`limit_threads_to_lsf_slots` in `evaluation/utils/lsf.py`), so that
-jobs sharing a node do not slow each other down.
+The search's jobs run `group_embedding.py` as a module, from `$REPO_DIR` (each runner's `code_dir`, unless its
+settings give another): the LSF runner's launcher is `$PYTHON -m`, and the local runner's is `python -m`. In an LSF
+job, `group_embedding.py` limits the math libraries' threads to the job's slots before it imports numpy and torch
+(`limit_threads_to_lsf_slots` in `evaluation/utils/lsf.py`), so that jobs sharing a node do not slow each other down.
+
+### Config files
+
+Three kinds of JSON file in `configs/` hold every path and value that is not code. Each may have a `description`
+(free text); any other key a script does not know is an error.
+
+- **Dataset config** (`dataset_mabe22_fly.json`, `dataset_mabe22_mouse.json`): information about the challenge
+  dataset. A relative file path in it is relative to `data_dir`.
+  - `data_dir`: the directory containing the data files `testtrain.npz`, `test1.npz`, `test2.npz` and
+    `usertrain.npz`
+  - `sequence_id_key`: the data files' key for the clips' sequence ids
+  - `n_slots`: maximum number of animals (checked against the data)
+  - `clip_length`: length of each sequence, in frames (checked against the data)
+  - `embedding_dims`: the challenge's embedding size: 256 for flies, 128 for mice
+  - `released_labels_file`: the labels released with UserTrain. Its `vocabulary` names the labels of the loss's
+    label term.
+  - `released_label_slots`: the released labels that refer to one animal, each with that animal's slot:
+    `perframe_aggression`, slot 0, for flies; none for mice
+  - `labels_file`: the challenge's labels of every task
+  - `splits_file`: the challenge's splits of the clips, including SubmissionTrain, publicTest (Test 1) and
+    privateTest (Test 2)
+  - `tasks_file`: the evaluator's task list and seeds; null for mice, meaning every task of `labels_file` with the
+    seeds 42-44
+  - `category_columns`: the tasks in each category column of the score tables
+  - `excluded_from_averages`: the tasks left out of the column averages: `male71G01_femaleBDP` for flies, none for
+    mice
+  - `presence_task`: the per-animal task labeled wherever its slot has an animal, which the augmented probes need:
+    `female` for flies; null for mice
+  - `per_animal_task_pattern`: the regular expression of the per-animal task names, whose groups are the behavior
+    and the slot; null for mice, whose tasks are all for the group
+- **Run config** (`run_fly_small_all_epoch500.json`, `run_mouse_neck_epoch200.json`): Information about the 
+  forecasting model, hidden states, and embedding hyperparameters. 
+  `group_embedding.py` takes it as `--config`; the command line overrides it, and it overrides the built-in
+  defaults.
+  - `dataset`: the dataset config, relative to the run config's directory
+  - `results_dir`: the model's results directory (an absolute path)
+  - `hidden_states`: the directory of the model's hidden-state caches, relative to `results_dir` unless absolute
+  - any option of `group_embedding.py fit` or `score` other than `config`, `embedding` and `mapping`, by its name:
+    - fit options every fit uses:
+      - `label_ridge`: the label heads' ridge penalty, relative to the mean eigenvalue of their input covariance
+      - `rounds`: the largest number of refinement rounds
+      - `max_iter`: the largest number of L-BFGS iterations per refinement round
+      - `clip_series_paddings`: the versions of the long-range target to fit (`within_clip`, `zero_padded`)
+      - `window_half`: how far the nearby-frames target reaches on each side, in frames: 150 for flies (the
+        default), 75 for mice
+      - `clip_series_step`: the step between the long-range target's offsets, in frames, which must divide the clip
+        length: 100 for flies (the default), 50 for mice
+    - the hyperparameters. Each but `layer` is a list, and `fit` fits every combination. The fly run config holds
+      the fly search's best setting; the mouse run config holds none, so its fits take them from the command line.
+      - `layer`: the model layer of the hidden states
+      - `banks`: the input filter banks, named as described at the end of this section
+      - `dims_per_animal`: the number of dims in each animal slot's block; the group mean gets the rest of
+        `embedding_dims`
+      - `weightings`: the reconstruction weights F,W,S,M of the four targets
+      - `lambdas`: the weight of the label term in the [loss](#loss)
+      - `group_weights`: the group-mean component's weight in the same-frame, nearby-frames and long-range
+        targets
+- **Search config** (`search_fly_small_all_epoch500.json`, `search_mouse_neck_epoch200.json`): coordinate search hyperparameters. `coordinate_search.py` takes it as `--config`. Its directories are relative to the run config's `results_dir`.
+  - `run`: the run config, relative to the search config's directory
+  - `search_dir`: the search's directory
+  - `reusable_stats` (optional): directories of statistics computed earlier, by layer, which the search links instead
+    of recomputing when `fit` would accept them
+  - `values`: each parameter's values, in the order layer, bank, F, W, S, M, per animal, lambda, group weight,
+    window half, clip series step. A parameter with one value is fixed rather than swept. The window half and the
+    clip series step must have one value each, since neither the statistics files' names nor the setting directory
+    names include them, so fits with different values would share those files and directories.
+  - `starts`: each descent's starting setting
+  - `margin`: how much more than the current setting a parameter's best value must score on Test 1 for the
+    parameter to move
+  - `max_cycles`: the most cycles a descent runs
+  - `max_attempts`: the most jobs started for one fit or for the Test 2 evaluation; once that many have been
+    started, with none running and no score, it has failed
+  - `max_fits`: the cap on the fit jobs the search starts, over all its runs (`--max_fits` overrides it)
+  - `job_time_limits_minutes`: the time limit of each kind of job: a fit that computes its statistics, a fit that
+    reads them, and the Test 2 evaluation
+  - `runners`: each job runner's settings, the keyword arguments of its class in `evaluation/utils/job_runners.py`:
+    - `lsf`: `log_dir`, `launcher` (the command that runs a module), `queues`, `slots` and `login_host`
+    - `local`: `log_dir`, `launcher`, `gpus` and `state_dir`
+
+    Either may also give `code_dir`, the directory its jobs run in (default: the repository's root).
+
+No config defines the filter banks: a bank's name is its definition, `win<W>[_seqbumps<R>][_clipmean]`
+(`group_embedding.parse_bank_name`):
+- `win<W>`: `W` single frames centered on the current frame (`W` odd)
+- `_seqbumps<R>`: then 6 raised-cosine bumps on each side, reaching `R` frames
+- `_clipmean`: then the clip-mean filter
+
+A bank may reach at most `window_half` frames on each side. The fly search's banks are `win1`, `win15` and
+`win1_seqbumps150`, and the mouse search's `win1`, `win7`, `win15` and `win1_seqbumps75`, each with and without
+`_clipmean`.
 
 ## How to run
 
@@ -874,38 +975,37 @@ $PYTHON -m evaluation.scripts.run_cache_hidden $MODEL_CONFIG_DIR/config_fly_llm_
 ```
 
 It writes `$RESULTS_DIR/hidden_states/test1/`; run it for each of `testtrain`, `test1`, `test2` and `usertrain`, one cluster job
-each. It uses every GPU the job has, and rerunning the same command resumes an interrupted job. `search_config.json` names
-`$RESULTS_DIR/hidden_states` as "hidden_states".
+each. It uses every GPU the job has, and rerunning the same command resumes an interrupted job. The run config
+(`configs/run_fly_small_all_epoch500.json`) names `$RESULTS_DIR/hidden_states` as `hidden_states`.
 
 **Hyperparameter search and embedding optimization**, from `$REPO_DIR`:
 
 ```
-python -m evaluation.scripts.mabe22.coordinate_search --runner lsf --watch 15 --max_fits 400 [--dry_run]
+python -m evaluation.scripts.mabe22.coordinate_search --config evaluation/scripts/mabe22/configs/search_fly_small_all_epoch500.json \
+    --runner lsf --watch 15 [--max_fits 400] [--dry_run]
 ```
 
-Each run replays every descent from the scores saved on disk, starts the fits that are due through the job runner, and rewrites `search_log.md`; with `--watch 15` it repeats every 15 minutes until the search is done. Run again after the search is done, it starts nothing and reports the result. `--runner local` runs the fits as local processes, one per GPU, instead of LSF jobs. `--max_fits` caps the fit jobs started over all runs. The data, cache and result paths, and the runners' settings, are in `search_config.json`. A fit that computes the statistics for a (layer, input filter bank) runs first; the other fits of that pair start on a later run.
+Each run replays every descent from the scores saved on disk, starts the fits that are due through the job runner, and rewrites `search_log.md`; with `--watch 15` it repeats every 15 minutes until the search is done. Run again after the search is done, it starts nothing and reports the result. `--runner local` runs the fits as local processes, one per GPU, instead of LSF jobs. `--max_fits` caps the fit jobs started over all runs (default: the search config's `max_fits`, 400). The paths, the search's values and the runners' settings are in the config files ([Config files](#config-files)). A fit that computes the statistics for a (layer, input filter bank) runs first; the other fits of that pair start on a later run.
 
 **Apply the chosen hyperparameters**: fit, score and save the embedding of the search's best setting (layer 6,
-`win15_clipmean`, 136 shared + 12 per fly, lambda 0.5, rec 0.4-0.2-0.4-0, group weight 0.5), for example for another
-forecasting model. Run each command from `$REPO_DIR`, with `$PYTHON`, as one GPU job. The search ran its jobs with 8
-slots on `gpu_a100` or `gpu_h100`, with a time limit of 240 minutes for a fit that also computes its input statistics
-and 90 minutes otherwise.
+`win15_clipmean`, 136 shared + 12 per fly, lambda 0.5, rec 0.4-0.2-0.4-0, group weight 0.5). The run config holds
+these hyperparameters, with the fit options the search used. For another forecasting model, copy the run config and
+change its `results_dir` and `hidden_states`. Run each command from `$REPO_DIR`, with `$PYTHON`, as one GPU job. The
+search ran its jobs with 8 slots on `gpu_a100` or `gpu_h100`, with a time limit of 240 minutes for a fit that also
+computes its input statistics and 90 minutes otherwise.
 
-1. Cache the model's hidden states as above, into a HIDDEN_STATES folder; the fit needs only layer 6
-   (`--layers 6`).
+1. Cache the model's hidden states as above; the fit needs only layer 6 (`--layers 6`).
 2. Fit the setting into a FIT_DIR:
 
    ```
-   $PYTHON -m evaluation.scripts.mabe22.group_embedding fit --hidden_states HIDDEN_STATES --fit_dir FIT_DIR \
-       --layer 6 --banks win15_clipmean --dims_per_fly 12 --weightings 0.4,0.2,0.4,0 --lambdas 0.5 \
-       --group_weights 0.5
+   $PYTHON -m evaluation.scripts.mabe22.group_embedding fit \
+       --config evaluation/scripts/mabe22/configs/run_fly_small_all_epoch500.json --fit_dir FIT_DIR
    ```
 
-   It writes the input statistics, `FIT_DIR/stats_win15_clipmean.npz` (with its `.json`), and the mapping's folder,
+   It writes the input statistics, `FIT_DIR/stats_win15_clipmean.npz` (with its `.json`), and the mapping's directory,
    `FIT_DIR/shared136_perfly12_lambda0.5_win15_clipmean_rec0.4-0.2-0.4-0/` (MAPPING_DIR below), with the projections
-   (`maps.npz`), `summary.json`, and the Test 1 scores in `eval_test1/`. The options left out keep their defaults,
-   which are the values the search used: `--clip_series_paddings within_clip`, `--label_ridge 0.1`, `--rounds 5` and
-   `--max_iter 200`.
+   (`maps.npz`), `summary.json` (which also records the dataset config), and the Test 1 scores in `eval_test1/`.
+   An option given on the command line overrides the run config's value, e.g. `--layer 7`.
 3. Score it on Test 2, into `MAPPING_DIR/eval_test2/`:
 
    ```
@@ -921,27 +1021,31 @@ and 90 minutes otherwise.
 
 The search's own fit of this setting, for this model, is
 `$RESULTS_DIR/coordinate_search/layer06/shared136_perfly12_lambda0.5_win15_clipmean_rec0.4-0.2-0.4-0/`. Its
-`summary.json` records the two hidden-state folders used before the caches were merged into
-`$RESULTS_DIR/hidden_states`, so `score` needs `--hidden_states $RESULTS_DIR/hidden_states` for it.
+`summary.json` records neither the dataset nor the merged hidden-state directory (it records the two directories
+used before the caches were merged into `$RESULTS_DIR/hidden_states`), so `score` needs both on its command line:
+`score --config evaluation/scripts/mabe22/configs/run_fly_small_all_epoch500.json --mapping MAPPING_DIR
+--hidden_states $RESULTS_DIR/hidden_states ...`. (`score` takes the dataset from the run config, but not its
+`hidden_states`: with `--mapping` it uses the directory each mapping's `summary.json` records, unless `--hidden_states`
+is given.)
 
-## Where results are
+## Results locations
 
 Under `$RESULTS_DIR`:
-- `hidden_states/`: the hidden states of layers 3-9, one folder per data file (`testtrain/`, `test1/`, `test2/`,
+- `hidden_states/`: the hidden states of layers 3-9, one directory per data file (`testtrain/`, `test1/`, `test2/`,
   `usertrain/`), each with `rows.npz`, `layer_03.npy` ... `layer_09.npy` (float32) and `meta.json`. The states of
   frames with at least 511 earlier frames in their session were computed with bf16 autocast, the others in full
   float32 (`meta.json` lists each layer's sources).
 
 Under `$RESULTS_DIR/coordinate_search/`:
-- `layer03/` ... `layer09/`: one folder per fit, named as in [Parameters and names](#parameters-and-names) (setting folder names do not include the layer), each with `maps.npz`, `summary.json` and `eval_test1/`. Fits per layer: 11, 37, 10, 85, 10, 144 and 11 for layers 3 to 9.
-- The input statistics, `stats_<inputs>.npz`, in each layer folder: 24 computed by the search, 10 links to the same
-  statistics in other result folders (`round4/` for layer 5, `layers/layerNN/` for `win15_clipmean` at the other
-  layers), listed in `search_config.json` under "reusable_stats".
+- `layer03/` ... `layer09/`: one directory per fit, named as in [Parameters and names](#parameters-and-names) (setting directory names do not include the layer), each with `maps.npz`, `summary.json` and `eval_test1/`. Fits per layer: 11, 37, 10, 85, 10, 144 and 11 for layers 3 to 9.
+- The input statistics, `stats_<inputs>.npz`, in each layer directory: 24 computed by the search, 10 links to the same
+  statistics in other result directories (`round4/` for layer 5, `layers/layerNN/` for `win15_clipmean` at the other
+  layers), listed in the search config under "reusable_stats".
 - The search's best: `layer06/shared136_perfly12_lambda0.5_win15_clipmean_rec0.4-0.2-0.4-0/`, with `eval_test1/` and
   `eval_test2/`.
 - `search_log.md`: every cycle of every descent, with each one-parameter change's score; `driver.log`: what each run started; `attempts.json`: the number of attempts per fit (and per Test 2 evaluation); `search_rules.json`: the search's rules, written by the first run of the current `coordinate_search.py` that is not a dry run.
 
-## All fits
+## All results from coordinate search
 
 Every fit of the search, 308 in all, with its official F1 scores on Test 1 (the challenge's evaluator seeds 42-44),
 by category and averaged over the tasks (Avg. F1), sorted by Avg. F1. The columns are those of
@@ -952,7 +1056,7 @@ python -m evaluation.scripts.mabe22.analysis settings $RESULTS_DIR/coordinate_se
 ```
 
 official (alpha 1, any seed), slot mean (test1)
-| shared | per fly | lambda | layer | inputs | rec F-W-S-M | group weight | Fly type | Stim. control | Stim. aggr. | Line category | Male/female | Manual | Avg. F1 |
+| shared | per animal | lambda | layer | inputs | rec F-W-S-M | group weight | Fly type | Stim. control | Stim. aggr. | Line category | Male/female | Manual | Avg. F1 |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | 136 | 12 | 0.5 | 6 | win15_clipmean | 0.4-0.2-0.4-0 | 0.75 | 0.657 | 0.512 | 0.567 | 0.725 | 0.896 | 0.264 | 0.566 |
 | 136 | 12 | 0.75 | 6 | win15_clipmean | 0.4-0.2-0.4-0 | 0.5 | 0.656 | 0.508 | 0.567 | 0.725 | 0.897 | 0.258 | 0.565 |

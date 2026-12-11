@@ -1,18 +1,21 @@
 """Tables of the evaluations of settings fitted by group_embedding.py fit (e.g. the coordinate search's fits), from
 their saved summary.json files.
 
-Every setting's folder holds summary.json (the setting's parameters, written by group_embedding.py fit;
-setting_parameters reads it) and one folder per evaluation (eval_test1/ and others: summary.json from
+Every setting's directory holds summary.json (the setting's parameters, written by group_embedding.py fit;
+setting_parameters reads it) and one directory per evaluation (eval_test1/ and others: summary.json from
 group_embedding.py score, with the column averages 'columns<suffix>' and the per-task scores 'per_task<suffix>';
-averages leave out male71G01_femaleBDP).
+averages leave out the dataset's excluded tasks, for flies male71G01_femaleBDP).
 
 Tables (Markdown, printed), from the repository's root:
     python -m evaluation.scripts.mabe22.analysis settings EVAL_DIR [EVAL_DIR ...] [--test_set test1] [--versions ...]
         [--compact]
-    python -m evaluation.scripts.mabe22.analysis per_task EVAL_DIR [EVAL_DIR ...]
+    python -m evaluation.scripts.mabe22.analysis per_task EVAL_DIR [EVAL_DIR ...] --config RUN_FILE
         [--versions '' _tuned_or_pooled_permaug] [--test_set test1]
-Each subcommand's help (SUBCOMMAND -h) describes it. The tables read only settings fitted by group_embedding.py fit;
-the fits of earlier fit scripts (not in this repository) lack some of the parameters they show.
+per_task takes the dataset's task categories from a run config (RUN_FILE, e.g.
+evaluation/scripts/mabe22/configs/run_fly_small_all_epoch500.json, which names its dataset config;
+group_embedding.load_run_config). Each subcommand's help (SUBCOMMAND -h) describes it. The tables read only settings
+fitted by group_embedding.py fit; the fits of earlier fit scripts (not in this repository) lack some of the parameters
+they show.
 """
 import argparse
 import json
@@ -24,28 +27,31 @@ import numpy as np
 # This repository on the path when the script is run by its file name
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))))
 from evaluation.scripts.mabe22.group_embedding import (AUGMENTATIONS, BASE_SCORE_VERSIONS, POOLED_SUFFIX,  # noqa: E402
-                                                       SCORE_VERSIONS, SPECIES, SUMMARY_FILE, TARGETS, column_average)
+                                                       SCORE_VERSIONS, SUMMARY_FILE, TARGETS, column_average,
+                                                       load_run_config)
 
 # ---------------------------------------------------------------------------------------------------------------------
 # Score versions
 # ---------------------------------------------------------------------------------------------------------------------
 
 # The tables show score versions, the summary.json key suffixes of group_embedding.py score. The evaluator trains a
-# linear probe on the embedding for each task (for each fly slot, for a per-fly task) with each of three random seeds;
-# a version says how the probes are trained and their predictions combined. Its suffix is a vote suffix (a key of
-# group_embedding.BASE_SCORE_VERSIONS: '' is ridge penalty alpha 1 with a frame positive if any seed's probe says so,
-# the official score; '_majority' is alpha 1 with a majority vote over the seeds; '_tuned' is each task's alpha chosen
-# on the evaluator's held-out 10% with a majority vote; '_tuned_or' is the chosen alpha with a frame positive if any
-# seed's probe says so), then POOLED_SUFFIX or nothing (POOLED_SUFFIX: each per-fly task scored on the test frames of
-# all fly slots pooled; without it, the mean of the slots' scores), then an augmentation suffix (a key of
-# group_embedding.AUGMENTATIONS: the per-fly probes trained on augmented frames) or nothing. Avg. F1, which the tables
-# sort by, is the mean F1 over the classification tasks that are not in SPECIES['fly']['excluded_from_averages'].
-TUNED_POOLED = '_tuned' + POOLED_SUFFIX  # chosen alpha, majority vote, per-fly tasks pooled
-TUNED_OR_POOLED = '_tuned_or' + POOLED_SUFFIX  # chosen alpha, any seed, per-fly tasks pooled
-# tuned OR pooled with permutation-augmented per-fly probes: the score the earlier search rounds compared on, which the
-# settings tables list first and sort the --compact table by (the coordinate search compares on the official score)
+# linear probe on the embedding for each task (for each animal slot, for a per-animal task) with each of three random
+# seeds; a version says how the probes are trained and their predictions combined. Its suffix is a vote suffix (a key
+# of group_embedding.BASE_SCORE_VERSIONS: '' is ridge penalty alpha 1 with a frame positive if any seed's probe says
+# so, the official score; '_majority' is alpha 1 with a majority vote over the seeds; '_tuned' is each task's alpha
+# chosen on the evaluator's held-out 10% with a majority vote; '_tuned_or' is the chosen alpha with a frame positive if
+# any seed's probe says so), then POOLED_SUFFIX or nothing (POOLED_SUFFIX: each per-animal task scored on the test
+# frames of all animal slots pooled; without it, the mean of the slots' scores), then an augmentation suffix (a key of
+# group_embedding.AUGMENTATIONS: the per-animal probes trained on augmented frames) or nothing. Avg. F1, which the
+# tables sort by, is the mean F1 over the classification tasks that are not in the dataset config's
+# excluded_from_averages.
+TUNED_POOLED = '_tuned' + POOLED_SUFFIX  # chosen alpha, majority vote, per-animal tasks pooled
+TUNED_OR_POOLED = '_tuned_or' + POOLED_SUFFIX  # chosen alpha, any seed, per-animal tasks pooled
+# tuned OR pooled with permutation-augmented per-animal probes: the score the earlier search rounds compared on, which
+# the settings tables list first and sort the --compact table by (the coordinate search compares on the official score)
 MAIN = SCORE_VERSIONS['tuned_or']
-# the title of each score version with the standard (not augmented) per-fly probes, in the order of the settings tables
+# the title of each score version with the standard (not augmented) per-animal probes, in the order of the settings
+# tables
 BASE_VERSION_TITLES = {TUNED_OR_POOLED: 'chosen alpha, any seed, pooled',
                        TUNED_POOLED: 'tuned pooled: chosen alpha, majority vote, pooled',
                        '_tuned': 'chosen alpha, majority vote, slot mean',
@@ -59,7 +65,7 @@ BASE_VERSION_TITLES = {TUNED_OR_POOLED: 'chosen alpha, any seed, pooled',
 assert set(BASE_VERSION_TITLES) == {vote + pooling for vote in BASE_SCORE_VERSIONS for pooling in ['', POOLED_SUFFIX]}
 # the title of every score version: the standard probes' versions, then each augmentation's
 VERSION_TITLES = {**BASE_VERSION_TITLES,
-                  **{version + tag: f"{title}, {augmentation['name']} per-fly probes"
+                  **{version + tag: f"{title}, {augmentation['name']} per-animal probes"
                      for tag, augmentation in AUGMENTATIONS.items() for version, title in BASE_VERSION_TITLES.items()}}
 DEFAULT_VERSIONS = [MAIN] + [version for version in VERSION_TITLES if version != MAIN]  # settings' default --versions
 # settings --compact: the score columns, each with its title, its score version and its column of the averages
@@ -145,15 +151,15 @@ SUMMARY_PARAMETER_KEYS = ['shared_dims', 'dims_per_animal', 'lambda', 'layer', '
 def setting_parameters(setting):
     """
     parameters = setting_parameters(setting)
-    Reads a setting's parameters from the SUMMARY_FILE that group_embedding.py fit wrote into its folder. Raises
+    Reads a setting's parameters from the SUMMARY_FILE that group_embedding.py fit wrote into its directory. Raises
     ValueError if the summary lacks one of them (SUMMARY_PARAMETER_KEYS, or a weight of group_embedding.TARGETS), as
     the summaries of earlier fit scripts and of earlier versions of group_embedding.py fit can.
     Inputs:
-    setting: the setting's folder, which holds SUMMARY_FILE; str
+    setting: the setting's directory, which holds SUMMARY_FILE; str
     Outputs:
     parameters: the setting's parameters; dict with keys
       'shared': the number of dims of the group-mean component; int
-      'per fly': the number of dims per fly slot; int
+      'per animal': the number of dims per animal slot; int
       'lambda': the weight of the label term in the loss; float
       'layer': the transformer layer whose hidden states were fit; int
       'bank': the input filter bank, e.g. 'win15_clipmean'; str
@@ -171,7 +177,7 @@ def setting_parameters(setting):
     if missing:
         raise ValueError(f"{setting}: its {SUMMARY_FILE} lacks {', '.join(missing)}, so it was not written by "
                          f"group_embedding.py fit")
-    return {'shared': summary['shared_dims'], 'per fly': summary['dims_per_animal'], 'lambda': summary['lambda'],
+    return {'shared': summary['shared_dims'], 'per animal': summary['dims_per_animal'], 'lambda': summary['lambda'],
             'layer': summary['layer'], 'bank': summary['bank'],
             'weights': tuple(summary['weights'][target] for target in TARGETS),
             'clip series padding': summary['clip_series_padding'], 'group weight': summary['group_weight']}
@@ -182,7 +188,7 @@ def weights_text(weights):
     text = weights_text(weights)
     Formats reconstruction weights as the text of the tables: each weight with 3 significant digits, joined by '-',
     e.g. (0.333, 0.333, 0.334, 0) -> '0.333-0.333-0.334-0'. For four weights, the text is the 'rec' part of the
-    folder names that group_embedding.setting_name makes.
+    directory names that group_embedding.setting_name makes.
     Inputs:
     weights: the weights of the reconstruction targets, e.g. (F, W, S, M); sequence of floats
     Outputs:
@@ -201,27 +207,27 @@ GROUP_WEIGHT_COLUMN = 'group weight'
 LAYER_COLUMN = 'layer'  # optional column, right before BANK_COLUMN
 TARGETS_COLUMN = 'targets'  # optional column, right after WEIGHTS_COLUMN
 # the parameter columns that every settings table has, in table order (parameter_columns inserts the optional ones)
-PARAMETER_COLUMNS = ['shared', 'per fly', 'lambda', BANK_COLUMN, WEIGHTS_COLUMN, GROUP_WEIGHT_COLUMN]
+PARAMETER_COLUMNS = ['shared', 'per animal', 'lambda', BANK_COLUMN, WEIGHTS_COLUMN, GROUP_WEIGHT_COLUMN]
 # the texts of the targets column (SETTINGS_HELP, targets, describes each)
 WITHIN_CLIP, SERIES_ZERO_PADDED = 'within clip', 'clip series zero-padded'
 SETTINGS_HELP = """One Markdown table of the evaluations per score version, the setting's parameters as columns:
-    shared, per fly dims of the group-mean component and per fly slot
+    shared, per animal  dims of the group-mean component and per animal slot
     lambda          weight on the label loss
     layer           the transformer layer whose hidden states were fit. The column appears only if the evaluations'
                     layers differ
-    inputs          a filter bank: win1 (the current frame), win15, win1_seqbumps150, and the same with _clipmean
-                    (the clip-mean filter added)
-    rec F-W-S-M     weights on the reconstruction targets: same frame (F, frame), nearby frames (W, window, within
-                    +-150 frames), distant frames (S, clip_series, offsets +-100 ... +-4400) and clip average (M,
-                    clip_mean)
+    inputs          a filter bank of the dataset config, e.g. for flies win1 (the current frame), win15,
+                    win1_seqbumps150, and the same with _clipmean (the clip-mean filter added)
+    rec F-W-S-M     weights on the reconstruction targets: same frame (F, frame), nearby frames (W, window; for flies
+                    within +-150 frames), distant frames (S, clip_series; for flies offsets +-100 ... +-4400) and clip
+                    average (M, clip_mean)
     targets         within clip: every reconstruction target's frame pairs lie inside the clip; clip series
                     zero-padded: group_embedding.py fit --clip_series_paddings zero_padded with S > 0. The column
                     appears only if both kinds are present
     group weight    omega_s, the group-mean component's weight in the same-frame, nearby-frames and distant-frames
                     targets (the deviation component's is 1 - omega_s)
-EVAL_DIR: a group_embedding.py score output folder inside the folder of a setting that group_embedding.py fit made,
-whose summary.json gives the parameters. MAIN is tuned OR
-pooled with permutation-augmented per-fly probes ('_tuned_or_pooled_permaug'). Default: for each score version (MAIN
+EVAL_DIR: a group_embedding.py score output directory inside the directory of a setting that group_embedding.py fit
+made, whose summary.json gives the parameters. MAIN is tuned OR
+pooled with permutation-augmented per-animal probes ('_tuned_or_pooled_permaug'). Default: for each score version (MAIN
 first, then the standard probes' versions, then the augmented ones), a Markdown table of the test set's column
 averages. --compact: one table with the overall F1 of tuned OR pooled for the permutation-augmented (MAIN), standard
 and swap-augmented probes, of tuned pooled (majority vote) with permutation-augmented probes and of the official score,
@@ -236,13 +242,14 @@ def parameter_texts(eval_dir):
     """
     texts = parameter_texts(eval_dir)
     Formats the parameters of the setting that an evaluation belongs to (setting_parameters, from the summary.json of
-    the setting folder that holds eval_dir) as the text of the settings table's parameter columns; SETTINGS_HELP
+    the setting directory that holds eval_dir) as the text of the settings table's parameter columns; SETTINGS_HELP
     describes each column.
     Inputs:
-    eval_dir: an evaluation folder (an output folder of group_embedding.py score) inside a setting's folder; str
+    eval_dir: an evaluation directory (an output directory of group_embedding.py score) inside a setting's directory;
+      str
     Outputs:
     texts: the text of each parameter column; dict, column name -> str, with keys
-      'shared', 'per fly': the dims of the group-mean component and per fly slot
+      'shared', 'per animal': the dims of the group-mean component and per animal slot
       'lambda': the weight of the label term in the loss, formatted with %g
       LAYER_COLUMN ('layer'): the transformer layer whose hidden states were fit
       BANK_COLUMN ('inputs'): the input filter bank
@@ -257,7 +264,7 @@ def parameter_texts(eval_dir):
     # nothing and it counts as within clip
     _, _, series, _ = parameters['weights']  # F, W, S, M
     zero_padded = parameters['clip series padding'] == 'zero_padded' and series > 0
-    return {'shared': str(parameters['shared']), 'per fly': str(parameters['per fly']),
+    return {'shared': str(parameters['shared']), 'per animal': str(parameters['per animal']),
             'lambda': f"{parameters['lambda']:g}", LAYER_COLUMN: str(parameters['layer']),
             BANK_COLUMN: parameters['bank'], WEIGHTS_COLUMN: weights_text(parameters['weights']),
             TARGETS_COLUMN: SERIES_ZERO_PADDED if zero_padded else WITHIN_CLIP,
@@ -287,15 +294,15 @@ def evaluation_rows(eval_dirs):
     """
     rows = evaluation_rows(eval_dirs)
     Reads the evaluations of a settings table, each with its setting's parameter column texts (parameter_texts). An
-    evaluation folder without summary.json is reported ('missing: <path>', printed) and skipped.
+    evaluation directory without summary.json is reported ('missing: <path>', printed) and skipped.
     Inputs:
-    eval_dirs: the evaluation folders (output folders of group_embedding.py score, each inside a setting's folder);
-      list of str
+    eval_dirs: the evaluation directories (output directories of group_embedding.py score, each inside a setting's
+      directory); list of str
     Outputs:
     rows: one per evaluation that has a summary.json, in the order of eval_dirs; list of dicts with keys
       'parameters' (its parameter column texts; dict) and 'evaluation' (its summary.json contents; dict)
     """
-    # Read each evaluation's summary and its setting's parameter texts; report and skip a folder without summary.json
+    # Read each evaluation's summary and its setting's parameter texts; report and skip a directory without summary.json
     rows = []
     for eval_dir in eval_dirs:
         path = os.path.join(eval_dir, SUMMARY_FILE)
@@ -310,16 +317,16 @@ def compact_settings_table(eval_dirs, test_set):
     """
     compact_settings_table(eval_dirs, test_set)
     Prints the settings subcommand's --compact table as Markdown (SETTINGS_HELP describes it): one row per evaluation
-    that has the tuned OR pooled score with the standard (not augmented) per-fly probes (TUNED_OR_POOLED), with its
+    that has the tuned OR pooled score with the standard (not augmented) per-animal probes (TUNED_OR_POOLED), with its
     setting's parameters (parameter_columns) and its main scores as columns. The other evaluations are left out, and
-    an evaluation folder without summary.json is reported and skipped (evaluation_rows). The score columns are those
+    an evaluation directory without summary.json is reported and skipped (evaluation_rows). The score columns are those
     of COMPACT_SCORES (blank where an evaluation lacks the score version), then the grid of alphas that the tuned
     scores choose from ('wide' if the summary records 'relative_alphas', "evaluator's" if it does not). The
     evaluations that have MAIN come first, sorted by MAIN's Avg. F1, then the others, sorted by TUNED_OR_POOLED's
     Avg. F1, each descending.
     Inputs:
-    eval_dirs: the evaluation folders (output folders of group_embedding.py score, each inside a setting's folder);
-      list of str
+    eval_dirs: the evaluation directories (output directories of group_embedding.py score, each inside a setting's
+      directory); list of str
     test_set: the test set whose averages are printed, e.g. 'test1' or 'test2'; str
     """
     # Keep the evaluations that have TUNED_OR_POOLED, since rank sorts the evaluations without MAIN by it
@@ -356,11 +363,11 @@ def settings_tables(eval_dirs, test_set, versions):
     in versions that some evaluation has, titled by VERSION_TITLES (or by the version itself if it has no title) and
     test_set. A table has one row per evaluation that has the version, sorted by Avg. F1, descending; its columns are
     the setting's parameters (parameter_columns, chosen from the table's rows) and the version's column averages on
-    test_set, as listed by the first evaluation that has the version (average_column_names). An evaluation folder
+    test_set, as listed by the first evaluation that has the version (average_column_names). An evaluation directory
     without summary.json is reported and skipped (evaluation_rows).
     Inputs:
-    eval_dirs: the evaluation folders (output folders of group_embedding.py score, each inside a setting's folder);
-      list of str
+    eval_dirs: the evaluation directories (output directories of group_embedding.py score, each inside a setting's
+      directory); list of str
     test_set: the test set whose averages are printed, e.g. 'test1' or 'test2'; str
     versions: the score versions to print, each a summary.json key suffix (e.g. MAIN, or '' for the official score);
       list of str
@@ -391,13 +398,14 @@ def settings_tables(eval_dirs, test_set, versions):
 # Table: per_task (every task's score for a few settings)
 # ---------------------------------------------------------------------------------------------------------------------
 
-PER_TASK_HELP = """Every task's score (all 50 fly tasks) for a few settings, one Markdown table per score version, with
-the tasks as rows (grouped by their category: Fly type, Stim. control, ...) and the settings as columns.
-EVAL_DIR: a group_embedding.py score output folder inside the folder of a setting that group_embedding.py fit made; the
-setting's parameters name its column. Versions are summary.json key suffixes ('' is the official score,
-'_tuned_or_pooled_permaug' is MAIN, tuned OR pooled with permutation-augmented per-fly probes). Each table ends with
-'Avg. F1', the mean over the classification tasks (the evaluation's own column average), which leaves out the tasks in
-SPECIES['fly']['excluded_from_averages'] (their rows are marked). Settings keep the order given on the command line.
+PER_TASK_HELP = """Every task's score for a few settings, one Markdown table per score version, with the tasks of the
+dataset's category columns as rows (grouped by category, e.g. for flies Fly type, Stim. control, ...; all 50 fly
+tasks) and the settings as columns. The categories come from the dataset config that --config RUN_FILE names.
+EVAL_DIR: a group_embedding.py score output directory inside the directory of a setting that group_embedding.py fit
+made; the setting's parameters name its column. Versions are summary.json key suffixes ('' is the official score,
+'_tuned_or_pooled_permaug' is MAIN, tuned OR pooled with permutation-augmented per-animal probes). Each table ends
+with 'Avg. F1', the mean over the classification tasks (the evaluation's own column average), which leaves out the
+dataset's excluded_from_averages tasks (their rows are marked). Settings keep the order given on the command line.
 """
 
 
@@ -405,37 +413,40 @@ def setting_title(eval_dir):
     """
     title = setting_title(eval_dir)
     Makes a per_task table's column title that names the setting's parameters (as the settings table's texts,
-    parameter_texts): the input filter bank, the group-mean dims + the dims per fly, lambda, the reconstruction
+    parameter_texts): the input filter bank, the group-mean dims + the dims per animal, lambda, the reconstruction
     weights F-W-S-M and the group weight, e.g. 'win15_clipmean, 136 + 12, lambda 0.25, rec 0.333-0.333-0.334-0, group
     weight 0.5'.
     Inputs:
-    eval_dir: an evaluation folder inside a setting's folder; str
+    eval_dir: an evaluation directory inside a setting's directory; str
     Outputs:
     title: the column title; str
     """
     texts = parameter_texts(eval_dir)
-    return (f"{texts[BANK_COLUMN]}, {texts['shared']} + {texts['per fly']}, lambda {texts['lambda']}, "
+    return (f"{texts[BANK_COLUMN]}, {texts['shared']} + {texts['per animal']}, lambda {texts['lambda']}, "
             f"rec {texts[WEIGHTS_COLUMN]}, group weight {texts[GROUP_WEIGHT_COLUMN]}")
 
 
-def per_task_table(eval_dirs, versions, test_set):
+def per_task_table(eval_dirs, versions, test_set, dataset):
     """
-    per_task_table(eval_dirs, versions, test_set)
-    Prints, for each score version, a Markdown table of every fly task's score (PER_TASK_HELP describes it), titled
-    by VERSION_TITLES. A table has one row per fly task, grouped by category in the evaluator's order
-    (SPECIES['fly']['columns']), and one column per evaluation, titled by its setting's parameters (setting_title), in
-    the given order. Tasks in SPECIES['fly']['excluded_from_averages'] are marked '(not in Avg. F1)'. A score is
-    blank where an evaluation lacks the task. The last row is each evaluation's Avg. F1 (column_average).
+    per_task_table(eval_dirs, versions, test_set, dataset)
+    Prints, for each score version, a Markdown table of every task's score (PER_TASK_HELP describes it), titled by
+    VERSION_TITLES. A table has one row per task of the dataset's category columns, grouped by category in the
+    dataset's order, and one column per evaluation, titled by its setting's parameters (setting_title), in the given
+    order. Tasks in the dataset's excluded_from_averages are marked '(not in Avg. F1)'. A score is blank where an
+    evaluation lacks the task. The last row is each evaluation's Avg. F1 (column_average).
     Inputs:
-    eval_dirs: the evaluation folders (output folders of group_embedding.py score, each inside a setting's folder),
-      one table column each; list of str
+    eval_dirs: the evaluation directories (output directories of group_embedding.py score, each inside a setting's
+      directory), one table column each; list of str
     versions: the score versions to print, each a summary.json key suffix that names how the evaluator's probes were
       trained and their predictions combined (e.g. '' for the official score), a key of VERSION_TITLES and present in
       every evaluation; list of str
     test_set: the test set whose scores are printed, e.g. 'test1' or 'test2'; str
+    dataset: the dataset record of the evaluations' dataset (group_embedding.load_run_config), whose
+      'category_columns' (category -> its tasks, in the evaluator's order) and 'excluded_from_averages' (the tasks
+      not in 'Avg. F1') this table uses; dict
     """
-    categories = SPECIES['fly']['columns']  # category -> its tasks, in the evaluator's order
-    excluded = SPECIES['fly']['excluded_from_averages']  # tasks not in 'Avg. F1'
+    categories = dataset['category_columns']  # category -> its tasks, in the evaluator's order
+    excluded = dataset['excluded_from_averages']  # tasks not in 'Avg. F1'
     # Read each evaluation's summary and make its column title once, for the tables of every version
     summaries = [read_json(os.path.join(d, SUMMARY_FILE)) for d in eval_dirs]
     titles = [setting_title(d) for d in eval_dirs]
@@ -497,17 +508,21 @@ def main():
 
     subparser = add_subcommand(commands, 'per_task', "table: every task's score for a few settings", PER_TASK_HELP)
     subparser.add_argument('eval_dirs', nargs='+')
+    subparser.add_argument('--config', required=True, metavar='RUN_FILE',
+                           help="a run config, whose dataset config gives the task categories")
     subparser.add_argument('--versions', nargs='+', default=[SCORE_VERSIONS['official'], MAIN])
     subparser.add_argument('--test_set', default=TEST1)
 
-    # Run the chosen subcommand; settings with --compact prints the one compact table instead of a table per version
+    # Run the chosen subcommand; settings with --compact prints the one compact table instead of a table per version.
+    # per_task reads the dataset record from the run config that --config names
     args = parser.parse_args()
     if args.command == 'settings' and args.compact:
         compact_settings_table(args.eval_dirs, args.test_set)
     elif args.command == 'settings':
         settings_tables(args.eval_dirs, args.test_set, args.versions)
     else:
-        per_task_table(args.eval_dirs, args.versions, args.test_set)
+        _, dataset = load_run_config(args.config)
+        per_task_table(args.eval_dirs, args.versions, args.test_set, dataset)
 
 
 if __name__ == '__main__':

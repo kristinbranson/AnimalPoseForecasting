@@ -5,7 +5,7 @@ the two methods, active and submit, that each kind of runner defines. There are 
 - 'lsf' (LSFRunner) submits each job to the cluster's IBM LSF scheduler with bsub, and lists the jobs with bjobs,
   both through evaluation/utils/lsf.py (here if LSF is installed on this machine, otherwise on a login node via ssh).
 - 'local' (LocalRunner) starts each job as a background process on this machine, at most one job per GPU at a time.
-  It writes each started job's process id to a file in a folder (state_dir), so that a program started later can
+  It writes each started job's process id to a file in a directory (state_dir), so that a program started later can
   tell which of the jobs are still running.
 Reporting which jobs are still queued or running lets a program that is run repeatedly avoid starting a job twice.
 evaluation/scripts/mabe22/coordinate_search.py is such a program: it starts each fit as a job, and each time it runs,
@@ -34,12 +34,12 @@ submit raises SubmissionError if the job could not be submitted; active raises R
 listed.
 
 The runner's settings, config, are a dict of the keyword arguments of the runner's constructor (coordinate_search.py
-reads them from its search_config.json's "runners"):
+reads them from its search config's "runners"):
   lsf:   code_dir, log_dir, launcher (list of str), queues (list; successive jobs rotate over them), slots (LSF slots
          per job), login_host (optional: the login node on which bsub and bjobs are run via ssh when LSF is not
          installed on this machine; default lsf.LOGIN_HOST)
-  local: code_dir, log_dir, launcher (list of str), gpus (list of GPU ids), state_dir (the folder of the started jobs'
-         process id files)
+  local: code_dir, log_dir, launcher (list of str), gpus (list of GPU ids), state_dir (the directory of the started
+         jobs' process id files)
 Supporting another scheduler (e.g. SLURM, with sbatch and squeue) means adding a subclass of JobRunner that defines
 active and submit, and adding it to RUNNERS.
 """
@@ -111,8 +111,8 @@ def process_exists(pid, start_time=None):
 
 
 class JobRunner(abc.ABC):
-    """What every job runner has: the folder the jobs run in, the folder of their output, the launcher, the dry_run
-    switch, and the two methods active and submit, which each kind of runner defines."""
+    """What every job runner has: the directory the jobs run in, the directory of their output, the launcher, the
+    dry_run switch, and the two methods active and submit, which each kind of runner defines."""
 
     def __init__(self, code_dir, log_dir, launcher):
         """
@@ -120,8 +120,8 @@ class JobRunner(abc.ABC):
         Sets the settings every runner has, with dry_run False. Called by the constructor of each kind of runner;
         JobRunner itself cannot be made, as it does not define active and submit.
         Inputs:
-        code_dir: the folder the jobs run in; str
-        log_dir: the folder of the jobs' output files; str
+        code_dir: the directory the jobs run in; str
+        log_dir: the directory of the jobs' output files; str
         launcher: the command that starts a Python script on the runner's machines, followed by the script and its
           arguments, for example ["python", "-m"]; list of str
         Outputs:
@@ -180,8 +180,8 @@ class LSFRunner(JobRunner):
         lsf.run_lsf_command: here if LSF is installed on this machine, otherwise on login_host via ssh. The runner
         starts with dry_run False and no job submitted.
         Inputs:
-        code_dir: the folder the jobs run in (bsub -cwd); str
-        log_dir: the folder of the jobs' LSF output files, <log_dir>/<job name>_<LSF job id>.log; str
+        code_dir: the directory the jobs run in (bsub -cwd); str
+        log_dir: the directory of the jobs' LSF output files, <log_dir>/<job name>_<LSF job id>.log; str
         launcher: the command that runs a job's Python script, followed by the script and its arguments, for example
           ["/path/to/env/bin/python", "-m"]; list of str
         queues: the LSF queues to submit to; successive submissions rotate over them; list of str
@@ -261,15 +261,15 @@ class LocalRunner(JobRunner):
         Makes a runner that starts jobs as background processes on this machine, at most one per GPU at a time. The
         runner starts with dry_run False.
         Inputs:
-        code_dir: the folder the jobs run in; str
-        log_dir: the folder of the jobs' output: each job's stdout and stderr are appended to <log_dir>/<job name>.log;
-          str
+        code_dir: the directory the jobs run in; str
+        log_dir: the directory of the jobs' output: each job's stdout and stderr are appended to
+          <log_dir>/<job name>.log; str
         launcher: the command that runs a job's Python script, followed by the script and its arguments, for example
           ["python", "-m"]; list of str
         gpus: the ids of the GPUs the jobs may use, for example [0, 1]; list. A job's GPU id is passed to it as
           CUDA_VISIBLE_DEVICES.
-        state_dir: the folder that records the jobs started, so that a LocalRunner made later with the same state_dir,
-          in this process or in another one, sees them; str. It holds one file
+        state_dir: the directory that records the jobs started, so that a LocalRunner made later with the same
+          state_dir, in this process or in another one, sees them; str. It holds one file
           <process id>.json per job started, {'name': job name, 'pid': process id, 'gpu': GPU id, 'start_time': the
           process's start time (process_start_time; None if it could not be read)}; files written without
           'start_time' are read as well. When dry_run is False, LocalRunner._running deletes the file of a job that no
@@ -373,8 +373,8 @@ class LocalRunner(JobRunner):
           and arguments (JobRunner.job_command), in code_dir, as a background process in a new session (so that it
           keeps running if the process that called submit ends), with CUDA_VISIBLE_DEVICES set to the first free GPU
           and stdout and stderr appended to <log_dir>/<name>.log; and writes the job's <process id>.json to state_dir,
-          with the process's start time (process_start_time). Raises SubmissionError if the folders cannot be created
-          or the process cannot be started.
+          with the process's start time (process_start_time). Raises SubmissionError if the directories cannot be
+          created or the process cannot be started.
         Inputs:
         name: the job's name; str
         script: the Python script the job runs, a module name or a file in code_dir (see the module docstring); str
@@ -420,7 +420,7 @@ def make_runner(kind, config):
     Makes a job runner of the given kind with the given settings.
     Inputs:
     kind: the kind of runner: 'lsf' (LSFRunner) or 'local' (LocalRunner), the keys of RUNNERS; str
-    config: the runner's settings (in coordinate_search.py, search_config.json's "runners"[kind]); dict, passed as
+    config: the runner's settings (in coordinate_search.py, the search config's "runners"[kind]); dict, passed as
       keyword arguments to the runner's constructor (see the module docstring, LSFRunner.__init__ and
       LocalRunner.__init__)
     Outputs:

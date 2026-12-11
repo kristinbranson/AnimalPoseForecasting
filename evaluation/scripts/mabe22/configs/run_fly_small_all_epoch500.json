@@ -1,0 +1,18 @@
+{
+  "description": "The fly forecasting model fly_small_all_epoch500 on MABe22: its hidden-state caches and results directory, the fit options every fit of it uses, and the hyperparameters of the coordinate search's best setting.",
+  "dataset": "dataset_mabe22_fly.json",
+  "results_dir": "/nrs/branson/AnimalPoseForecasting/mabe22_group_embedding/fly_small_all_epoch500",
+  "hidden_states": "hidden_states",
+  "label_ridge": 0.1,
+  "rounds": 5,
+  "max_iter": 200,
+  "clip_series_paddings": ["within_clip"],
+  "window_half": 150,
+  "clip_series_step": 100,
+  "layer": 6,
+  "banks": ["win15_clipmean"],
+  "dims_per_animal": [12],
+  "weightings": ["0.4,0.2,0.4,0"],
+  "lambdas": [0.5],
+  "group_weights": [0.5]
+}
