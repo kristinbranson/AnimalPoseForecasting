@@ -6,10 +6,18 @@ import datetime
 import os
 from matplotlib import animation
 import pickle
+import copy
 
 from apf.utils import get_dct_matrix, compute_npad, save_animation
 from apf.data import process_test_data, interval_all, debug_less_data, chunk_data
 from apf.io import read_config, get_modeltype_str, load_and_filter_data, save_model, load_model, parse_modelfile, load_config_from_model_file
+from flyllm.cache import (
+    dataset_cache_dir_path_maybe,
+    dataset_cache_file_path,
+    dataset_cache_key,
+    load_dataset_cache,
+    save_dataset_cache,
+)
 from flyllm.config import read_config, keypointnames
 from flyllm.features import compute_features, sanity_check_tspred, get_sensory_feature_idx, compute_scale_perfly, compute_pose_distribution_stats
 from flyllm.pose import FlyExample, FlyPoseLabels, FlyObservationInputs
@@ -105,7 +113,7 @@ def init_state(config=None,seedrandom=True,res={}):
     device = torch.device(config['device'])
     if device.type == 'cuda':
         assert torch.cuda.is_available(), 'CUDA is not available'
-        
+
     res['device'] = device
     
     
@@ -269,6 +277,53 @@ def init_process_data(config=None,data=None,scale_perfly=None,
     
     return res
 
+def _dataloader_worker_args(config):
+    """
+    Keyword arguments for DataLoader controlling background worker processes, from config['num_workers'].
+    Workers are forked, so they share the in-memory data arrays with the main process copy-on-write.
+    Workers are deliberately not persistent: the training dataset re-tiles its chunks at the end of each
+    epoch (recompute_chunk_indices), and fresh workers forked at the start of each epoch see the new tiling.
+    """
+    num_workers = config.get('num_workers', 0)
+    if num_workers <= 0:
+        return {}
+    return {'num_workers': num_workers, 'persistent_workers': False, 'multiprocessing_context': 'fork'}
+
+def build_datasets(config, res, needtraindata, needvaldata, debug_uselessdata):
+    """
+    Builds the training and/or validation datasets with make_dataset, and stores them and their intermediate
+    data in res. Building them also changes config (e.g. dataset_params, discretize_epsilon).
+    """
+    if needtraindata:
+        # create dataset
+        res['train_data'] = {}
+        res['train_dataset'], res['train_data']['flyids'], res['train_data']['track'], res['train_data']['pose'], \
+            res['train_data']['velocity'], res['train_data']['sensory'], res['config']['dataset_params'], \
+            res['train_data']['isdata'], res['train_data']['isstart'], res['train_data']['useoutputmask'], \
+            res['train_data']['labels'], res['train_data']['categories'] = \
+            make_dataset(config,'intrainfile',return_all=True,debug=debug_uselessdata)
+        res['dataset_params'] = res['config']['dataset_params']
+
+    if needvaldata:
+        # create dataset
+        res['val_data'] = {}
+        res['val_dataset'], res['val_data']['flyids'], res['val_data']['track'], res['val_data']['pose'], \
+            res['val_data']['velocity'], res['val_data']['sensory'], res['config']['dataset_params'], \
+            res['val_data']['isdata'], res['val_data']['isstart'], res['val_data']['useoutputmask'], \
+            res['val_data']['labels'], res['val_data']['categories'] = \
+            make_dataset(config,'invalfile',return_all=True,debug=debug_uselessdata)
+        res['dataset_params'] = res['config']['dataset_params']
+
+def generate_and_save_dataset_cache(config, res, cache_file_path, cachekey, needtraindata, needvaldata,
+                                    debug_uselessdata):
+    """
+    Builds the datasets into res and config, as build_datasets does, and saves them to the dataset
+    cache file at cache_file_path, with key cachekey.
+    """
+    config_before = copy.deepcopy(config)
+    build_datasets(config, res, needtraindata, needvaldata, debug_uselessdata)
+    save_dataset_cache(cache_file_path, cachekey, config_before, config, res)
+
 def init_datasets(config=None,needtraindata=True,needvaldata=True,dct_m=None,idct_m=None,debug_uselessdata=False,res={}):
     """
     res = init_datasets(config=None,X=None,valX=None,traindataprocess='chunk',
@@ -306,35 +361,31 @@ def init_datasets(config=None,needtraindata=True,needvaldata=True,dct_m=None,idc
     res['ntrain_batches'] = None
     res['nval_batches'] = None
 
-    if needtraindata:
-        
-        # create dataset
-        res['train_data'] = {}
-        res['train_dataset'], res['train_data']['flyids'], res['train_data']['track'], res['train_data']['pose'], \
-            res['train_data']['velocity'], res['train_data']['sensory'], res['config']['dataset_params'], \
-            res['train_data']['isdata'], res['train_data']['isstart'], res['train_data']['useoutputmask'], \
-            res['train_data']['labels'], res['train_data']['categories'] = \
-            make_dataset(config,'intrainfile',return_all=True,debug=debug_uselessdata)
-        res['dataset_params'] = res['config']['dataset_params']
-        
-        # create dataloader
-        res['train_dataloader'] = DataLoader(res['train_dataset'], batch_size=config['batch_size'], shuffle=True, pin_memory=True)
-        
-        res['ntrain_batches'] = len(res['train_dataloader'])
-        
-    if needvaldata:
-        
-        # create dataset
-        res['val_data'] = {}
-        res['val_dataset'], res['val_data']['flyids'], res['val_data']['track'], res['val_data']['pose'], \
-            res['val_data']['velocity'], res['val_data']['sensory'], res['config']['dataset_params'], \
-            res['val_data']['isdata'], res['val_data']['isstart'], res['val_data']['useoutputmask'], \
-            res['val_data']['labels'], res['val_data']['categories'] = \
-            make_dataset(config,'invalfile',return_all=True,debug=debug_uselessdata)
-        res['dataset_params'] = res['config']['dataset_params']
+    cache_dir_path_maybe: str | None = dataset_cache_dir_path_maybe(config)
+    if cache_dir_path_maybe is None:
+        build_datasets(config, res, needtraindata, needvaldata, debug_uselessdata)
+    else:
+        cache_dir_path: str = cache_dir_path_maybe
+        cachekey = dataset_cache_key(config, needtraindata, needvaldata, debug_uselessdata)
+        cache_file_path = dataset_cache_file_path(cache_dir_path, cachekey)
+        if os.path.exists(cache_file_path):
+            load_dataset_cache(config, res, cache_file_path)
+        else:
+            generate_and_save_dataset_cache(config, res, cache_file_path, cachekey, needtraindata,
+                                            needvaldata, debug_uselessdata)
 
+    if needtraindata:
         # create dataloader
-        res['val_dataloader'] = DataLoader(res['val_dataset'], batch_size=config['batch_size'], shuffle=False, pin_memory=True)
+        res['train_dataloader'] = DataLoader(res['train_dataset'], batch_size=config['batch_size'], shuffle=True,
+                                             pin_memory=True, **_dataloader_worker_args(config))
+        res['ntrain_batches'] = len(res['train_dataloader'])
+
+    if needvaldata:
+        # create dataloader
+        # validation needs no gradients, so it can use the (typically larger) test batch size
+        val_batch_size = config.get('test_batch_size', config['batch_size'])
+        res['val_dataloader'] = DataLoader(res['val_dataset'], batch_size=val_batch_size, shuffle=False,
+                                           pin_memory=True, **_dataloader_worker_args(config))
         res['nval_batches'] = len(res['val_dataloader'])
     return res
 
