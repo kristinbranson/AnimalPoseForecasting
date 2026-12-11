@@ -1,0 +1,25 @@
+{
+  "description": "The MABe22 mouse triplet dataset: its data files, animal slots, embedding size, released labels, and the challenge evaluator's files and tables.",
+  "data_dir": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse-apf-ready-v3-mabe22-splits/round1",
+  "sequence_id_key": "seqnames",
+  "n_slots": 3,
+  "clip_length": 1800,
+  "embedding_dims": 128,
+  "released_labels_file": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse/mouse_triplet_train.npy",
+  "released_label_slots": {},
+  "labels_file": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse/mouse_triplets_test_labels.npy",
+  "splits_file": "/nrs/branson/AnimalPoseForecasting/mabe22-mouse-apf-ready-v3-mabe22-splits/metadata/round1/metadata/jax_split.json",
+  "tasks_file": null,
+  "category_columns": {
+    "Exp. day": ["experiment_day"],
+    "Time of day": ["time_of_day"],
+    "Strain": ["strain"],
+    "Movement": ["approaches", "chases"],
+    "Contact": ["close", "contact", "huddles", "oral_ear_contact", "oral_genital_contact", "oral_oral_contact"],
+    "Watching": ["watching"],
+    "Lights": ["lights"]
+  },
+  "excluded_from_averages": [],
+  "presence_task": null,
+  "per_animal_task_pattern": null
+}

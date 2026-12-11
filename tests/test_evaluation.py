@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from evaluation import cache_hidden, realism  # noqa: E402
 from evaluation.utils import simulation_windows, utils  # noqa: E402
-from evaluation.cache_hidden import hidden_last, prepare_store, window_rows  # noqa: E402
+from evaluation.cache_hidden import WindowBatches, hidden_last, prepare_store, window_rows  # noqa: E402
 from evaluation.scripts import apply_probes, train_probes  # noqa: E402
 from evaluation.stages import SETTINGS, data_suffix  # noqa: E402
 
@@ -98,8 +98,34 @@ def test_window_files_round_trip(tmp_path):
 
 def test_window_rows():
     ds = fake_dataset([(1, 10, 6), (0, 0, 5)], n_agents=2, n_frames=20)
-    agents, frames = window_rows(ds)
+    agents, frames, window_starts = window_rows(ds)
     assert agents.tolist() == [0, 0, 1, 1, 1] and frames.tolist() == [3, 4, 13, 14, 15]
+    assert window_starts.tolist() == [0, 1, 10, 11, 12]  # contextl = 4: each window ends at its frame
+
+
+def test_window_rows_include_short_context():
+    # every frame of both sessions; a frame with fewer than 3 earlier frames in its session has its window start at
+    # the session's first frame
+    ds = fake_dataset([(1, 10, 6), (0, 0, 5)], n_agents=2, n_frames=20)
+    agents, frames, window_starts = window_rows(ds, include_short_context=True)
+    assert agents.tolist() == [0] * 5 + [1] * 6
+    assert frames.tolist() == [0, 1, 2, 3, 4, 10, 11, 12, 13, 14, 15]
+    assert window_starts.tolist() == [0, 0, 0, 0, 1, 10, 10, 10, 10, 11, 12]
+
+
+def test_window_batches_short_context():
+    # each input value is 1 + agent * 100 + frame, so a window's contents name its frames; the session of agent 1 ends
+    # at the data's last frame, so its short windows reach past the array
+    n_frames = 16
+    ds = fake_dataset([(1, 10, 6), (0, 0, 5)], n_agents=2, n_frames=n_frames)
+    ds.inputs['x'].array = (1 + np.arange(2)[:, None, None] * 100 + np.arange(n_frames)[None, :, None]).astype(float)
+    agents, frames, window_starts = window_rows(ds, include_short_context=True)
+    batch, last_index = WindowBatches(ds, agents, frames, window_starts, batch_size=len(frames))[0]
+    assert last_index.tolist() == (frames - window_starts).tolist()
+    for i, (a, f, s) in enumerate(zip(agents, frames, window_starts)):
+        expected = np.zeros(ds.context_length)
+        expected[:f - s + 1] = 1 + a * 100 + np.arange(s, f + 1)  # the agent's frames up to f, then zeros
+        np.testing.assert_array_equal(batch[i, :, 0].numpy(), expected)
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +143,24 @@ def test_hidden_last_matches_model_forward():
         mine = hidden_last(model, x, [0, 2], mask)
     for k, layer in enumerate([0, 2]):
         np.testing.assert_allclose(mine[k].numpy(), np.asarray(hidden[layer])[:, -1], rtol=1e-5, atol=1e-5)
+
+
+def test_hidden_last_at_last_index_ignores_later_inputs():
+    # with the causal mask, the state at last_index of a window that holds zeros after last_index equals the state at
+    # the last position of the window cut there
+    from apf.models import TransformerModel
+    torch.manual_seed(0)
+    model = TransformerModel(d_input=7, d_output=3, d_model=16, nhead=2, d_hid=32, nlayers=3, dropout=0.).eval()
+    x = torch.randn(4, 12, 7)
+    last_index = torch.tensor([11, 3, 0, 7])
+    x[torch.arange(12)[None, :] > last_index[:, None]] = 0
+    mask = torch.nn.Transformer.generate_square_subsequent_mask(12)
+    with torch.no_grad():
+        mine = hidden_last(model, x, [0, 2], mask, last_index=last_index)
+        for i, k in enumerate(last_index.tolist()):
+            cut = hidden_last(model, x[i:i + 1, :k + 1], [0, 2],
+                              torch.nn.Transformer.generate_square_subsequent_mask(k + 1))
+            np.testing.assert_allclose(mine[:, i].numpy(), cut[:, 0].numpy(), rtol=1e-5, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
