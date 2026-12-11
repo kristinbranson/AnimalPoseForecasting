@@ -1207,6 +1207,19 @@ class ResNet2d(torch.nn.Module):
             self.collapse_dim = []
             self.is_fc_over_collapse_dim = False
 
+    def _load_from_state_dict(self,
+                              state_dict,
+                              prefix,
+                              *args,
+                              **kwargs):
+        # Older model files store fc.weight in Conv2d layout, (d_output, channel_count, kernel_height,
+        # kernel_width), from when self.fc was a Conv2d. Flattening the last three dimensions gives the weight of
+        # the equivalent Linear, since the Linear's inputs are in channel, kernel height, kernel width order.
+        weight_key = prefix + 'fc.weight'
+        if self.is_fc_over_collapse_dim and weight_key in state_dict and state_dict[weight_key].ndim == 4:
+            state_dict[weight_key] = state_dict[weight_key].flatten(1)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
     def forward(self, x):
 
         if self.transpose and not self.no_input_channels:
