@@ -650,7 +650,6 @@ class TransformerModel(torch.nn.Module):
                  nlayers: int = 12, dropout: float = 0.1,
                  ntokens_per_timepoint: int = 1,
                  input_idx=None, input_szs=None, embedding_types=None, embedding_params=None,
-                 is_conv2d_fc_linear: bool = True,
                  d_output_discrete=None, nbins=None,
                  dataset_params=None, config=None,
                  decoder_type='linear', # 'diffusion', 'flattened', 'flattened_simple
@@ -684,8 +683,7 @@ class TransformerModel(torch.nn.Module):
         # fully-connected layer from input size to d_model
         if input_idx is not None:
             self.encoder = ObsEmbedding(d_model=d_model, input_idx=input_idx, input_szs=input_szs,
-                                        embedding_types=embedding_types, embedding_params=embedding_params,
-                                        is_conv2d_fc_linear=is_conv2d_fc_linear)
+                                        embedding_types=embedding_types, embedding_params=embedding_params)
         else:
             self.encoder = torch.nn.Linear(d_input, d_model)
 
@@ -802,13 +800,7 @@ class TransformerModel(torch.nn.Module):
 
 
 class ObsEmbedding(torch.nn.Module):
-    def __init__(self,
-                 d_model: int,
-                 input_idx,
-                 input_szs,
-                 embedding_types,
-                 embedding_params,
-                 is_conv2d_fc_linear: bool = True):
+    def __init__(self, d_model: int, input_idx, input_szs, embedding_types, embedding_params):
 
         super().__init__()
 
@@ -854,8 +846,7 @@ class ObsEmbedding(torch.nn.Module):
                 channels = [input_channels, ] + params['channels']
                 params = {k1: v for k1, v in params.items() if k1 != 'channels'}
                 encodercurr = ResNet2d(channels, d_model, no_input_channels=no_input_channels, d_input=szcurr,
-                                       single_output=True, transpose=True, is_fc_linear=is_conv2d_fc_linear,
-                                       **params)
+                                       single_output=True, transpose=True, **params)
             else:
                 # consider adding graph networks
                 raise ValueError(f'Unknown embedding type {emb}')
@@ -1165,12 +1156,7 @@ def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dim
 
 class ResNet2d(torch.nn.Module):
     def __init__(self, channels, d_output, d_input=None, no_input_channels=False, single_output=False, transpose=False,
-                 is_fc_linear=True, **kwargs):
-        """
-        is_fc_linear says how the final layer is built when single_output is True and d_input is given, so that
-        the layer spans each dimension whose size d_input gives: as a Linear (True, the default) or as the
-        equivalent Conv2d (False). The two compute the same function, but the Linear is faster to train.
-        """
+                 **kwargs):
         super().__init__()
         self.channels = channels
         self.d_output = d_output
@@ -1196,7 +1182,7 @@ class ResNet2d(torch.nn.Module):
             if d_input is not None:
                 sz = self.layers[-1].compute_output_shape(sz[1:])
         # self.collapse_dim lists the dimensions (-2 for height, -1 for width) that the output does not have.
-        # self.is_fc_over_collapse_dim says whether self.fc is a Linear over the channels and those dimensions.
+        # self.is_fc_over_collapse_dim says whether self.fc is a linear layer over the channels and those dimensions.
         if single_output:
             if d_input is None:
                 self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
@@ -1209,16 +1195,12 @@ class ResNet2d(torch.nn.Module):
                 kernel_height = int(sz[1]) if is_height_collapsed else 1
                 kernel_width = int(sz[2]) if is_width_collapsed else 1
                 self.avg_pool = None
+                # This is equivalent to a Conv2d with kernel size (kernel_height, kernel_width) and no padding,
+                # applied to an input whose size equals the kernel size along each dimension in collapse_dim. It is
+                # a Linear because cuDNN picks a very slow kernel for the backward pass of such a convolution.
+                self.fc = torch.nn.Linear(channels[-1] * kernel_height * kernel_width, d_output)
                 self.collapse_dim = _collapsed_dimensions(is_height_collapsed, is_width_collapsed)
-                if is_fc_linear:
-                    # This is equivalent to the Conv2d below, applied to an input whose size equals the kernel
-                    # size along each dimension in collapse_dim. It is a Linear by default because cuDNN picks a
-                    # very slow kernel for the backward pass of such a convolution.
-                    self.fc = torch.nn.Linear(channels[-1] * kernel_height * kernel_width, d_output)
-                    self.is_fc_over_collapse_dim = True
-                else:
-                    self.fc = torch.nn.Conv2d(channels[-1], d_output, (kernel_height, kernel_width), padding='valid')
-                    self.is_fc_over_collapse_dim = False
+                self.is_fc_over_collapse_dim = True
         else:
             self.avg_pool = None
             self.fc = torch.nn.Conv2d(channels[-1], d_output, 1)
@@ -1230,16 +1212,12 @@ class ResNet2d(torch.nn.Module):
                               prefix,
                               *args,
                               **kwargs):
-        # The final layer's weight is stored in Linear layout, (d_output, channel_count * kernel_height *
-        # kernel_width), or in Conv2d layout, (d_output, channel_count, kernel_height, kernel_width), depending on
-        # is_fc_linear when the model was saved, and model files from when self.fc was always a Conv2d have the
-        # Conv2d layout. Reshaping converts either one to the other, since the Linear's inputs are in channel,
-        # kernel height, kernel width order.
+        # Older model files store fc.weight in Conv2d layout, (d_output, channel_count, kernel_height,
+        # kernel_width), from when self.fc was a Conv2d. Flattening the last three dimensions gives the weight of
+        # the equivalent Linear, since the Linear's inputs are in channel, kernel height, kernel width order.
         weight_key = prefix + 'fc.weight'
-        if weight_key in state_dict:
-            saved_weight = state_dict[weight_key]
-            if saved_weight.shape != self.fc.weight.shape and saved_weight.numel() == self.fc.weight.numel():
-                state_dict[weight_key] = saved_weight.reshape(self.fc.weight.shape)
+        if self.is_fc_over_collapse_dim and weight_key in state_dict and state_dict[weight_key].ndim == 4:
+            state_dict[weight_key] = state_dict[weight_key].flatten(1)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x):
@@ -1398,7 +1376,6 @@ def initialize_model(config, train_dataset, device):
         MODEL_ARGS['input_idx'], MODEL_ARGS['input_szs'] = train_dataset.get_input_shapes()
         MODEL_ARGS['embedding_types'] = config['obs_embedding_types']
         MODEL_ARGS['embedding_params'] = config['obs_embedding_params']
-        MODEL_ARGS['is_conv2d_fc_linear'] = config.get('conv2d_fc_as_linear', True)
     d_input = train_dataset.d_input
     if train_dataset.flatten:
         MODEL_ARGS['ntokens_per_timepoint'] = train_dataset.ntokens_per_timepoint

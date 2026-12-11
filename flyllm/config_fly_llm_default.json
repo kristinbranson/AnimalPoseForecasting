@@ -145,9 +145,6 @@
     "_comment_use_sdpa_math_kernel": "whether to run training and validation under sdpa_kernel(SDPBackend.MATH), restricting attention to PyTorch's unfused implementation; this was needed to avoid nans in training, but is slower than the fused kernels PyTorch otherwise chooses",
     "use_sdpa_math_kernel": true,
 
-    "_comment_conv2d_fc_as_linear": "whether a conv2d observation embedding builds its final layer, which spans a full input dimension, as a Linear (true, much faster, since cuDNN's backward pass for the equivalent convolution is very slow) or as that Conv2d (false); the two compute the same function, and a model file saved with either setting loads with the other",
-    "conv2d_fc_as_linear": true,
-
     "_comment_num_workers": "number of background worker processes for the training and validation DataLoaders (0 = load in the main process)",
     "num_workers": 4,
 
