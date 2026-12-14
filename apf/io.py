@@ -77,6 +77,16 @@ def load_model(loadfile, model, device, lr_optimizer=None, scheduler=None, confi
         model.load_state_dict(state['model'])
     if lr_optimizer is not None and ('lr_optimizer' in state):
         lr_optimizer.load_state_dict(state['lr_optimizer'])
+        # The optimizer keeps buffers shaped like each parameter (e.g. AdamW's moment estimates). A checkpoint from
+        # when ResNet2d's final layer was a Conv2d has them in that layer's 4-D weight layout, so reshape any
+        # buffer that has its parameter's element count but not its shape.
+        for parameter, parameter_state in lr_optimizer.state.items():
+            for buffer_name, buffer in parameter_state.items():
+                is_buffer_in_old_layout = (torch.is_tensor(buffer) and buffer.ndim > 0
+                                           and buffer.shape != parameter.shape
+                                           and buffer.numel() == parameter.numel())
+                if is_buffer_in_old_layout:
+                    parameter_state[buffer_name] = buffer.reshape(parameter.shape)
     if scheduler is not None and ('scheduler' in state):
         scheduler.load_state_dict(state['scheduler'])
     if config is not None:
