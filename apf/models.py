@@ -1118,7 +1118,7 @@ def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dim
     """ Applies a linear layer to the channels and the collapsed dimensions of features.
 
     Args:
-        linear: torch.nn.Linear whose input size is the number of channels times the size of features along each
+        layer: torch.nn.Linear whose input size is the number of channels times the size of features along each
             collapsed dimension.
         features: Tensor of shape (batch_size, channel_count, height, width).
         collapsed_dimensions: list of the dimensions that are collapsed, where -2 is the height and -1 is the
@@ -1126,7 +1126,7 @@ def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dim
 
     Returns:
         Tensor of shape (batch_size, d_output, output_height, output_width), where d_output is the output size of
-        linear. The output height is 1 if the height is collapsed, and height otherwise, and likewise the width.
+        layer. The output height is 1 if the height is collapsed, and height otherwise, and likewise the width.
     """
     # Split the height into an output height and a kernel height, and the width likewise. A collapsed dimension is
     # all kernel, with an output size of 1, and a dimension that is not collapsed is all output, with a kernel
