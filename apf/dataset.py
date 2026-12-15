@@ -215,8 +215,10 @@ class Zscore(Operation):
         if self.mean is None:
             self.compute(data)
         # mean and std are (n_features,), so they broadcast over any leading axes, with or without an
-        # agent axis
-        return (data - self.mean) / self.std
+        # agent axis. Divide in place, to allocate one full-size array instead of two.
+        zscored = data - self.mean
+        zscored /= self.std
+        return zscored
 
     def invert(self, data: np.ndarray) -> np.ndarray:
         """ Applies the inverse zscoring to data.
@@ -1378,6 +1380,14 @@ def collate_nested_dicts(batch):
         return batch
 
 
+def _as_float32(data: Data) -> Data:
+    """ Returns data with its array converted to float32, if it is a higher-precision float numpy array. """
+    array = data.array
+    if isinstance(array, np.ndarray) and np.issubdtype(array.dtype, np.floating) and array.dtype.itemsize > 4:
+        return data._replace(array=array.astype(np.float32))
+    return data
+
+
 class Dataset(torch.utils.data.Dataset):
     """ Contains ground truth data and can be supplied to torch's DataLoader to produce chunks of data.
 
@@ -1407,8 +1417,9 @@ class Dataset(torch.utils.data.Dataset):
             metadata: dict | None = None,
             useoutputmask: np.ndarray | None = None,
     ):
-        self.inputs = inputs
-        self.labels = labels
+        # get_chunk returns float32 chunks anyway, so storing float32 arrays gives the same chunks in half the memory
+        self.inputs = {key: _as_float32(data) for key, data in inputs.items()}
+        self.labels = {key: _as_float32(data) for key, data in labels.items()}
         self.isstart = isstart
         self.context_length = context_length
         self.metadata = metadata
