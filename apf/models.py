@@ -1114,21 +1114,6 @@ class ResNet1d(torch.nn.Module):
         return x
 
 
-def _collapsed_dimensions(is_height_collapsed, is_width_collapsed):
-    """ Returns the list of the dimensions that are collapsed, where -2 is the height and -1 is the width.
-    """
-    if is_height_collapsed:
-        if is_width_collapsed:
-            return [-2, -1]
-        else:
-            return [-2]
-    else:
-        if is_width_collapsed:
-            return [-1]
-        else:
-            return []
-
-
 def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dimensions):
     """ Applies a linear layer to the channels and the collapsed dimensions of features.
 
@@ -1137,7 +1122,7 @@ def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dim
             collapsed dimension.
         features: Tensor of shape (batch_size, channel_count, height, width).
         collapsed_dimensions: list of the dimensions that are collapsed, where -2 is the height and -1 is the
-            width, as returned by _collapsed_dimensions.
+            width.
 
     Returns:
         Tensor of shape (batch_size, d_output, output_height, output_width), where d_output is the output size of
@@ -1209,7 +1194,9 @@ class ResNet2d(torch.nn.Module):
                 # applied to an input whose size equals the kernel size along each dimension in collapse_dim. It is
                 # a Linear because cuDNN picks a very slow kernel for the backward pass of such a convolution.
                 self.fc = torch.nn.Linear(channels[-1] * kernel_height * kernel_width, d_output)
-                self.collapse_dim = _collapsed_dimensions(is_height_collapsed, is_width_collapsed)
+                # The dimensions that are collapsed, where -2 is the height and -1 is the width
+                height_and_width_dimensions = np.array([-2, -1])
+                self.collapse_dim = height_and_width_dimensions[[is_height_collapsed, is_width_collapsed]].tolist()
                 self.is_fc_over_collapse_dim = True
         else:
             self.avg_pool = None
