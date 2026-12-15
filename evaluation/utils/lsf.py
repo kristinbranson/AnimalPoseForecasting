@@ -24,6 +24,8 @@ import traceback
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 LOGIN_HOST = 'login2'  # where LSF commands are run via ssh when this machine has no LSF
+BSUB_TIMEOUT_SECONDS = 900  # how long to wait for bsub, which can take minutes when LSF is busy
+BJOBS_NO_JOBS_MESSAGE = 'no unfinished job found'  # bjobs' message (lowercased) when the user has no job left
 
 THREAD_COUNT_VARIABLE_NAMES = ['OMP_NUM_THREADS', 'MKL_NUM_THREADS', 'OPENBLAS_NUM_THREADS']
 
@@ -43,28 +45,42 @@ def limit_threads_to_lsf_slots():
     return int(slots)
 
 
-def run_lsf_command(args, timeout=120):
-    """Runs an LSF command (e.g. ['bjobs', ...]) here if LSF is installed, otherwise on LOGIN_HOST via ssh.
-
-    Fails within `timeout` seconds instead of hanging, e.g. when ssh would wait for a password or a host key
-    confirmation (it never prompts: BatchMode). Returns the subprocess.CompletedProcess.
+def run_lsf_command(args, timeout=120, login_host=LOGIN_HOST, exception_type=SystemExit):
+    """
+    completed = run_lsf_command(args, timeout=120, login_host=LOGIN_HOST, exception_type=SystemExit)
+    Runs an LSF command (e.g. ['bjobs', ...]) and waits for it to end: here if the command is installed on this
+    machine, otherwise on login_host via ssh. Fails within timeout seconds instead of hanging, e.g. when ssh would wait
+    for a password or a host key confirmation (it never prompts: BatchMode). Raises exception_type, with a message
+    saying what to do, in two cases: the command does not answer within timeout seconds, or ssh fails (exit status
+    255). The LSF command's own exit status is not checked here; the callers check it.
+    Inputs:
+    args: the LSF command and its arguments; list of str
+    timeout: how long to wait for the command, in seconds; int, default 120
+    login_host: the host the command is run on via ssh when it is not installed on this machine; str, default
+      LOGIN_HOST
+    exception_type: the exception class raised when the command does not answer or ssh fails; default SystemExit,
+      which ends a command-line script with the message. A caller that goes on after such a failure passes another
+      class, e.g. RuntimeError.
+    Outputs:
+    completed: the finished command: its exit status (returncode), standard output (stdout) and standard error
+      (stderr), as text; subprocess.CompletedProcess
     """
     if shutil.which(args[0]):
         cmd, where = args, 'here'
     else:
-        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', LOGIN_HOST, shlex.join(args)]
-        where = f"on {LOGIN_HOST} via ssh (no {args[0]} on this machine)"
+        cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=20', login_host, shlex.join(args)]
+        where = f"on {login_host} via ssh (no {args[0]} on this machine)"
     try:
         res = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=timeout)
     except subprocess.TimeoutExpired:
         if where == 'here':  # LSF is installed, just slow: a bsub may still have gone through
-            raise SystemExit(f"{args[0]} did not answer within {timeout}s (LSF is slow right now). If this was a "
-                             f"bsub, the job may still have been submitted: check bjobs, then rerun this command, "
-                             f"which skips stages that are queued or running.")
-        raise SystemExit(f"{args[0]} {where} did not answer within {timeout}s. Run this script on a login node.")
+            raise exception_type(f"{args[0]} did not answer within {timeout}s (LSF is slow right now). If this was a "
+                                 f"bsub, the job may still have been submitted: check bjobs, then rerun this command, "
+                                 f"which skips stages that are queued or running.")
+        raise exception_type(f"{args[0]} {where} did not answer within {timeout}s. Run this script on a login node.")
     if res.returncode == 255 and cmd[0] == 'ssh':
-        raise SystemExit(f"Could not ssh to {LOGIN_HOST} to run {args[0]}: {res.stderr.strip()}\n"
-                         f"Run this script on a login node, where LSF is installed.")
+        raise exception_type(f"Could not ssh to {login_host} to run {args[0]}: {res.stderr.strip()}\n"
+                             f"Run this script on a login node, where LSF is installed.")
     return res
 
 
@@ -135,23 +151,48 @@ def job_prefix(run):
     return 'ev' + hashlib.sha1(run.dir.encode()).hexdigest()[:6]
 
 
-def active_jobs(run):
-    """{stage: {'state', 'job_id', 'reason'}} of this run's queued or running jobs ('reason': why it is pending)."""
-    prefix = job_prefix(run)
+def active_jobs(run=None, name_prefix=None, login_host=LOGIN_HOST, exception_type=SystemExit):
+    """
+    active = active_jobs(run=None, name_prefix=None, login_host=LOGIN_HOST, exception_type=SystemExit)
+    Lists this user's LSF jobs that are queued or running (pending, running, suspended, provisioning or waiting) and
+    whose names start with name_prefix, with each job's ID and why it is pending, using bjobs (run_lsf_command).
+    Raises exception_type if bjobs does not answer or ssh fails (run_lsf_command), and RuntimeError if bjobs fails for
+    a reason other than finding no such job.
+    Inputs:
+    run: the evaluation run whose stages' jobs are listed; evaluation.stages.Run. Used only when name_prefix is None.
+    name_prefix: the start of the names of the jobs to list, which is removed from the names in the output; str. ''
+      lists all of the user's jobs. None (default): '<job_prefix(run)>_', so that the names in the output are the
+      run's stages.
+    login_host, exception_type: passed to run_lsf_command
+    Outputs:
+    active: each job listed, by name; dict {job name without name_prefix, and for an element of a job array without
+      its index (str): {'state': its LSF state (str), 'job_id': its LSF job ID (str), 'reason': why it is pending
+      (str), or None when bjobs gives no reason}}. For a job array, a running element if one is running, otherwise
+      the first element bjobs lists.
+    """
+    if name_prefix is None:
+        name_prefix = job_prefix(run) + '_'
+    # List the jobs whose names start with name_prefix (with '', all of the user's jobs): each job's ID, name, state
+    # and pending reason, separated by '|' since a pending reason contains spaces
     fields = ['jobid', 'job_name', 'stat', 'pend_reason']
-    res = run_lsf_command(['bjobs', '-noheader', '-o', ' '.join(fields) + " delimiter='|'", '-J', f"{prefix}_*"])
-    if res.returncode != 0 and 'not found' not in (res.stdout + res.stderr).lower():
+    bjobs_command = (['bjobs', '-noheader', '-o', ' '.join(fields) + " delimiter='|'"]
+                     + (['-J', f"{name_prefix}*"] if name_prefix else []))
+    res = run_lsf_command(bjobs_command, login_host=login_host, exception_type=exception_type)
+    # bjobs exits with an error both when it finds no such job and when it fails; only the second is an error here
+    output = (res.stdout + res.stderr).lower()
+    if res.returncode != 0 and 'not found' not in output and BJOBS_NO_JOBS_MESSAGE not in output:
         raise RuntimeError(f"bjobs failed: {res.stdout}{res.stderr}")
+    # Keep the jobs in an active state, by name without name_prefix and without a job array element's index
     active = {}
     for line in res.stdout.splitlines():
-        parts = [x.strip() for x in line.split('|')]
-        if len(parts) < 3 or not parts[1].startswith(prefix + '_') or parts[2] not in (
+        parts = [x.strip() for x in line.split('|')]  # job ID, name, state, pending reason
+        if len(parts) < 3 or not parts[1].startswith(name_prefix) or parts[2] not in (
                 'PEND', 'RUN', 'PSUSP', 'USUSP', 'SSUSP', 'PROV', 'WAIT'):
             continue
-        stage = re.sub(r'\[\d+\]$', '', parts[1])[len(prefix) + 1:]
+        name = re.sub(r'\[\d+\]$', '', parts[1])[len(name_prefix):]
         reason = parts[3] if len(parts) > 3 and parts[3] not in ('', '-') else None
-        if stage not in active or parts[2] == 'RUN':  # an array with a running element counts as running
-            active[stage] = {'state': parts[2], 'job_id': parts[0], 'reason': reason}
+        if name not in active or parts[2] == 'RUN':  # an array with a running element counts as running
+            active[name] = {'state': parts[2], 'job_id': parts[0], 'reason': reason}
     return active
 
 
@@ -217,7 +258,7 @@ def submit(run, resources, dry_run=False):
             job_ids[stage] = f"<{stage}>"
             continue
         print(f"  {stage:<12} submitting: {shlex.join(cmd)}", flush=True)
-        res = run_lsf_command(cmd, timeout=900)  # bsub can take minutes when LSF is busy
+        res = run_lsf_command(cmd, timeout=BSUB_TIMEOUT_SECONDS)
         match = re.search(r'Job <(\d+)>', res.stdout)
         if res.returncode != 0 or not match:
             raise RuntimeError(f"bsub failed for {stage} (exit code {res.returncode}): {res.stdout}{res.stderr}")
