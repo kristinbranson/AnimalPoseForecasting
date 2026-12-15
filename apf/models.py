@@ -640,7 +640,7 @@ class FlattenedDecoderTransformer(torch.nn.Module):
 
 class TransformerModel(torch.nn.Module):
 
-    # When use_autocast is True, the input embedding and this many initial transformer layers are still computed
+    # When self.use_autocast is True, the input embedding and this many initial transformer layers are still computed
     # in float32. The embedding is scaled by sqrt(d_model) before the first layer, which makes that layer's
     # attention logits very large (~1e4), so bf16 rounding there badly distorts the attention and gradients.
     n_float32_layers_under_autocast = 1
@@ -654,7 +654,15 @@ class TransformerModel(torch.nn.Module):
                  dataset_params=None, config=None,
                  decoder_type='linear', # 'diffusion', 'flattened', 'flattened_simple
                  decoder_kwargs=None,
+                 use_autocast: bool = False,
                  ):
+        """
+    Args:
+      use_autocast: If True, forward passes run under torch.autocast with dtype bfloat16, except for the input
+        embedding and the first n_float32_layers_under_autocast transformer layers, which stay float32. This is
+        much faster on recent GPUs. It is set here, and not by the caller of forward, so that a model trained
+        with autocast is always run with it. Weights and outputs are float32 either way.
+    """
         super().__init__()
         self.model_type = 'Transformer'
 
@@ -709,6 +717,7 @@ class TransformerModel(torch.nn.Module):
 
         # store hyperparameters
         self.d_model = d_model
+        self.use_autocast = use_autocast
 
         # dataset parameters
         self.dataset_params = dataset_params
@@ -724,7 +733,6 @@ class TransformerModel(torch.nn.Module):
     def forward(
             self, src: torch.Tensor, mask: torch.Tensor = None, is_causal: bool = False,
             return_hidden: bool = False, gt: torch.Tensor = None,
-            use_autocast: bool = False,
     ) -> torch.Tensor:
         """
     Args:
@@ -732,10 +740,11 @@ class TransformerModel(torch.nn.Module):
       src_mask: Tensor, shape [seq_len, seq_len]
       return_hidden: Whether to include hidden states in the output. Hidden states are stored as a list of float arrays
         of shape (batch_size, seq_len, d_model).
-      use_autocast: If True, runs the forward pass under torch.autocast with dtype bfloat16, except for the input
-        embedding and the first n_float32_layers_under_autocast transformer layers, which stay float32.
     Returns:
       output Tensor of shape [batch_size, seq_len, ntoken]
+
+    If self.use_autocast is True, runs under torch.autocast with dtype bfloat16, except for the input embedding
+    and the first n_float32_layers_under_autocast transformer layers, which stay float32.
     """
 
         def autocast(is_enabled):
@@ -757,14 +766,14 @@ class TransformerModel(torch.nn.Module):
         output = src
         hidden_states = []
         for i, layer in enumerate(self.transformer_encoder.layers):
-            do_use_autocast_for_this_layer = (use_autocast and i >= self.n_float32_layers_under_autocast)
+            do_use_autocast_for_this_layer = (self.use_autocast and i >= self.n_float32_layers_under_autocast)
             with autocast(do_use_autocast_for_this_layer):
                 output = layer(output, src_mask=mask, is_causal=is_causal)
             if return_hidden:
                 hidden_states.append(output.detach().float().cpu().numpy())
 
         # project back to d_output space
-        with autocast(use_autocast):
+        with autocast(self.use_autocast):
             if gt is not None:
                 output = self.decoder(output, gt=gt)
             else:
@@ -1400,7 +1409,8 @@ def initialize_model(config, train_dataset, device):
         model = TransformerBestStateModel(d_input, d_output, **MODEL_ARGS).to(device)
         criterion = min_causal_criterion
     else:
-        model = TransformerModel(d_input, d_output, **MODEL_ARGS).to(device)
+        model = TransformerModel(d_input, d_output, use_autocast=config.get('use_autocast', False),
+                                 **MODEL_ARGS).to(device)
 
         if train_dataset.discretize:
             # Before refactor this was: config['weight_discrete'] = len(config['discreteidx']) / nfeatures
@@ -1470,13 +1480,12 @@ def compute_loss(model, dataloader, dataset, device, mask, criterion, config):
             return loss
 
 
-def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, input_gt=False, use_autocast=False):
+def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, input_gt=False):
     """ Average loss of model over all examples in dataloader, in eval mode.
 
     input_gt: if True, passes the ground-truth discrete labels to the model (teacher forcing, for the
     flattened decoders).
-    use_autocast: if True, runs the model forward pass under torch.autocast with dtype bfloat16. The loss
-    itself is always computed in float32.
+    The loss is always computed in float32, whether or not the model uses autocast.
     """
     model.eval()
     with torch.no_grad():
@@ -1488,10 +1497,9 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, input_g
         for i, example in enumerate(dataloader):
             if input_gt:
                 pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
-                             gt=example['labels_discrete'].to(device=device), use_autocast=use_autocast)
+                             gt=example['labels_discrete'].to(device=device))
             else:
-                pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
-                             use_autocast=use_autocast)
+                pred = model(example['input'].to(device=device), mask=mask, is_causal=True)
             loss_curr, loss_discrete_curr, loss_continuous_curr = mixed_causal_criterion(
                 example, pred, weight_discrete=weight_discrete, extraout=True
             )

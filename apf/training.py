@@ -52,7 +52,6 @@ def train(
         savefilestr: str | None = None,
         save_epoch: int | None = None,
         val_epoch: int = 1,
-        use_autocast: bool = False,
         use_sdpa_math_kernel: bool = True,
 ) -> tuple[TransformerModel, TransformerModel, dict]:
     """ Trains a model on train_dataloader, using val_dataloader to select the best_model.
@@ -82,9 +81,6 @@ def train(
         val_epoch: Computes the validation loss every val_epoch epochs, and always after the last epoch.
             Validation losses for other epochs are left as nan, and the best model is selected among the
             epochs that were validated. Defaults to 1.
-        use_autocast: If True, runs model forward passes (training and validation) under torch.autocast with
-            dtype bfloat16. This is much faster on recent GPUs. Weights, gradients, optimizer state, and
-            losses stay float32. Defaults to False.
         use_sdpa_math_kernel: If True, training and validation run under sdpa_kernel(SDPBackend.MATH), which
             restricts attention to PyTorch's unfused implementation. This was needed to avoid nans in
             training, but it is slower than the fused kernels PyTorch otherwise chooses, and stores the full
@@ -97,7 +93,7 @@ def train(
     """
     device = next(model.parameters()).device
 
-    if use_autocast:
+    if model.use_autocast:
         LOG.info('Using autocast')
     if not isinstance(val_epoch, int) or isinstance(val_epoch, bool) or val_epoch < 1:
         raise ValueError(f'val_epoch must be an integer >= 1, but is {val_epoch}')
@@ -163,10 +159,9 @@ def train(
             for step, example in enumerate(train_dataloader):
                 if model.input_gt_for_training:
                     pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
-                                 gt=example['labels_discrete'].to(device=device), use_autocast=use_autocast)
+                                 gt=example['labels_discrete'].to(device=device))
                 else:
-                    pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
-                                 use_autocast=use_autocast)
+                    pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal)
                 loss, loss_discrete, loss_continuous = criterion(
                     example, pred, weight_discrete=weight_discrete, extraout=True
                 )
@@ -208,7 +203,7 @@ def train(
             if do_val:
                 loss_epoch['val'][epoch], loss_epoch['val_discrete'][epoch], loss_epoch['val_continuous'][epoch] = \
                     compute_loss_mixed(model, val_dataloader, device, train_src_mask, weight_discrete=weight_discrete,
-                                       use_autocast=use_autocast, input_gt=model.input_gt_for_training)
+                                       input_gt=model.input_gt_for_training)
                 last_val_loss = loss_epoch['val'][epoch].item()
 
             if end_epoch_hook is not None:

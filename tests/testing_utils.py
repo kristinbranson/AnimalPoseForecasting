@@ -41,8 +41,7 @@ def require_file(path: str | pathlib.Path, description: str) -> None:
 class TrueLabelModel(torch.nn.Module):
     """Stand-in for a trained model: predicts the true labels and records what it was given.
 
-    simulate() only calls model.output(input, mask=..., is_causal=..., return_hidden=...,
-    use_autocast=...), model.eval() and
+    simulate() only calls model.output(input, mask=..., is_causal=..., return_hidden=...), model.eval() and
     model.parameters(), so this provides exactly those. Given an input covering frames
     [0, n), output returns the labels for frames [0, n) of the simulated window, so the last
     prediction is the true movement out of frame n - 1. simulate() must therefore be run with
@@ -66,13 +65,12 @@ class TrueLabelModel(torch.nn.Module):
         self.labels = labels
         self.last_input = None
 
-    def output(self, input: torch.Tensor, mask=None, is_causal=None, return_hidden=False,
-               use_autocast=False) -> dict[str, torch.Tensor]:
+    def output(self, input: torch.Tensor, mask=None, is_causal=None, return_hidden=False) -> dict[str, torch.Tensor]:
         """Returns the true labels for the frames covered by input, and records input.
 
         Args:
             input: (n_agents, n_input_frames, d_input) float tensor, frames [0, n_input_frames).
-            mask, is_causal, return_hidden, use_autocast: accepted for compatibility with
+            mask, is_causal, return_hidden: accepted for compatibility with
                 TransformerModel.output, ignored.
 
         Returns:

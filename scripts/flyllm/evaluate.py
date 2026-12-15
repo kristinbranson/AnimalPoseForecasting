@@ -6,7 +6,7 @@ does, but as a script.  It does two things with the validation data:
 - Simulates the flies open-loop: the model is given a burn-in of contextl real frames, and from then on its
   input is built from its own predictions.
 
-Both use the config's use_autocast setting, as validation during training does.
+Both run the model with autocast if its config's use_autocast is set, as training does.
 
 The results go to <out dir>:
 
@@ -43,7 +43,7 @@ from flyllm.simulation import animate_pose
 LOG = logging.getLogger('scripts.flyllm.evaluate')
 
 
-def compute_validation_loss(model, val_dataloader, device, config: dict) -> dict:
+def compute_validation_loss(model, val_dataloader, device) -> dict:
     """ Returns the total, discrete and continuous validation losses of model, computed as apf.training.train does. """
     val_dataset = val_dataloader.dataset
     mask = torch.nn.Transformer.generate_square_subsequent_mask(val_dataset.context_length, device=device)
@@ -52,7 +52,7 @@ def compute_validation_loss(model, val_dataloader, device, config: dict) -> dict
     weight_discrete = discrete_output_count / (discrete_output_count + continuous_output_count)
     loss, loss_discrete, loss_continuous = compute_loss_mixed(
         model, val_dataloader, device, mask, weight_discrete=weight_discrete,
-        use_autocast=config.get('use_autocast', False), input_gt=model.input_gt_for_training)
+        input_gt=model.input_gt_for_training)
     return {'val': loss, 'val_discrete': loss_discrete, 'val_continuous': loss_continuous}
 
 
@@ -143,7 +143,7 @@ def evaluate(config_file_path: str,
     val_data = res['val_data']
 
     LOG.info('Computing the validation loss...')
-    validation_loss = compute_validation_loss(model, res['val_dataloader'], res['device'], config)
+    validation_loss = compute_validation_loss(model, res['val_dataloader'], res['device'])
     LOG.info(f'Validation loss: {validation_loss}')
 
     # the simulated window is the burn-in, which is real data, followed by the simulated frames
@@ -169,7 +169,6 @@ def evaluate(config_file_path: str,
         max_contextl=config['contextl'],
         agent_ids=agent_ids,
         start_frame=start_frame,
-        use_autocast=config.get('use_autocast', False),
     )
     # simulate stops early if the model predicts a nan, and leaves the rest of the simulated track nan
     is_simulation_complete = not np.any(np.isnan(pred_track[agent_ids]))
