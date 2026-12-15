@@ -35,6 +35,7 @@ DATASET_CONFIG_KEYS = [
     'intrainfile', 'invalfile', 'contextl', 'tspred_global', 'dataset_params',
     'discreteidx', 'discretize_nbins', 'discretize_epsilon', 'all_discretize_epsilon', 'simplify_out',
     'bin_edges_absolute', 'categories', 'output_categories', 'augment_flip',
+    'body_centric_kp', 'use_raw_kp', 'use_raw_kp_sensory', 'global_velocity_only',
 ]
 
 def _json_default(x):
