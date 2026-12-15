@@ -1183,12 +1183,13 @@ class ResNet2d(torch.nn.Module):
                 sz = self.layers[-1].compute_output_shape(sz[1:])
         # self.collapse_dim lists the dimensions (-2 for height, -1 for width) that the output does not have.
         # self.is_fc_over_collapse_dim says whether self.fc is a linear layer over the channels and those dimensions.
+        self.collapse_dim = []
+        self.is_fc_over_collapse_dim = False
         if single_output:
             if d_input is None:
                 self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
                 self.fc = torch.nn.Linear(channels[-1], d_output)
                 self.collapse_dim = [-2, -1]
-                self.is_fc_over_collapse_dim = False
             else:
                 # The height and the width are each collapsed if their size was given in d_input
                 is_height_collapsed, is_width_collapsed = is_d_input
@@ -1204,8 +1205,6 @@ class ResNet2d(torch.nn.Module):
         else:
             self.avg_pool = None
             self.fc = torch.nn.Conv2d(channels[-1], d_output, 1)
-            self.collapse_dim = []
-            self.is_fc_over_collapse_dim = False
 
     def _load_from_state_dict(self,
                               state_dict,
