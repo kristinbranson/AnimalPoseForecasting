@@ -1,6 +1,6 @@
 """
 Find optimal bin edges for the discretized outputs of a config, as notebooks/flyllm_optimal_binning.py does, but as
-a script that runs headless.  Run it as python -m flyllm.batch_optimal_binning.
+a script that runs headless.  Run it as python -m scripts.flyllm.optimal_binning.
 
 Unlike the notebook, uses the config's own categories (the notebook overrides them to ['courtship']); pass
 --overrideconfig '{"categories": ["courtship"]}' to do as the notebook does.  Everything goes in <out dir>, with
@@ -19,7 +19,7 @@ import logging
 import os
 import time
 
-from apf.lsf import limit_threads_to_lsf_slots
+from cluster.lsf import limit_threads_to_lsf_slots
 
 limit_threads_to_lsf_slots()
 
@@ -38,7 +38,7 @@ from flyllm import optimal_binning
 from flyllm.config import featangle, posenames
 from flyllm.prepare import init_config
 
-LOG = logging.getLogger('flyllm.batch_optimal_binning')
+LOG = logging.getLogger('scripts.flyllm.optimal_binning')
 
 
 def save_figure(fig, file_path_without_extension: str):

@@ -41,14 +41,6 @@ def all_reduce_sum(x: torch.Tensor) -> torch.Tensor:
     return total
 
 
-def all_true(x: torch.Tensor) -> bool:
-    """ Whether the boolean scalar tensor x is true in every process.  Syncs with the GPU. """
-    x_int = x.detach().to(torch.int32)
-    if dist.is_initialized():
-        dist.all_reduce(x_int, op=dist.ReduceOp.MIN)
-    return bool(x_int.item())
-
-
 def broadcast_int(value: int, device: torch.device) -> int:
     """ Returns rank 0's value, in every process.  device is the process's GPU. """
     if not dist.is_initialized():

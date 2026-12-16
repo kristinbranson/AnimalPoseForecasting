@@ -35,14 +35,14 @@ For each variant, the flow diagram (left) shows how data is transformed, and the
 This finds bin edges for a config's discretized outputs as a batch job on a CPU node.  Using any Python environment with AnimalPoseForecasting installed:
 
 ```bash
-python -m flyllm.launch_optimal_binning <config>.json
+python -m cluster.launch_optimal_binning <config>.json
 ```
 
 - It defaults to the `local` CPU queue, 16 slots (240 GB) and an 8 h limit.
   - The job builds the training data itself and doesn't use the dataset cache, so it takes at least as long as a cache build.
   - Use `-n` for more slots, `-q` for another queue and `-W` for another time limit.
   - `--debug-uselessdata` runs on a small subset of the data, which takes about 5 min in the `short` queue.
-- Everything goes in `--outdir`: logs, figures and the bin edges.  The default is a new numbered directory under `./runs/`.  That directory must not already exist.
+- Everything goes in `--outdir`: logs, figures and the bin edges.  The default is a new numbered directory, `./runs/<config name>_optimal_binning_run_NN`.  That directory must not already exist.
   - `*_bin_edges.txt` lists each feature's bin edges, one line per feature, to copy into the config's `bin_edges_absolute`.  In the config, the feature indices are strings, e.g. `"0": [...]`.
   - `*_bininfo.npz` also has each feature's transition matrix and log likelihood.
 - As with training (below), the job runs with the same `python` you launch it with.  So that environment must be on a filesystem the compute nodes can see.
@@ -55,17 +55,17 @@ python -m flyllm.launch_optimal_binning <config>.json
 Preprocessing the data takes over an hour and doesn't need a GPU.  So build the cache on a CPU node first, and training jobs will just load it.  Using any Python environment with AnimalPoseForecasting installed:
 
 ```bash
-python -m flyllm.launch_build_dataset_cache <config>.json
+python -m cluster.launch_build_dataset_cache <config>.json
 ```
 
-- Its defaults fit the female config: the `local` CPU queue, 16 slots (240 GB) and a 6 h limit.
+- Its defaults fit the female fly data: the `local` CPU queue, 16 slots (240 GB) and a 6 h limit.
   - The last build took 84 min and peaked at 161 GB of memory.
   - Use `-n` for more slots, `-q` for another queue and `-W` for another time limit.
 - The cache file goes in the config's `dataset_cache_dir`.  Make sure that's set to a directory you can write to; `/nrs` is a good place.
   - The file is named after the data-related config settings.  If a matching cache already exists, the job finishes right away without doing anything.
-- Logs go in `--outdir`.  The default is a new numbered directory under `./runs/`.
+- Logs go in `--outdir`.  The default is a new numbered directory, `./runs/<config name>_build_dataset_cache_run_NN`.
 - As with training, the job runs with the same `python` you launch it with.  So that environment must be on a filesystem the compute nodes can see.
-- **When you need a new cache:** only when something that affects the data changes.  That means settings such as the data files, `categories`, features or binning; the data files themselves (their size or modification time); the code that builds the datasets (the files listed in `DATASET_SOURCE_FILES` in `flyllm/prepare.py`); or whether the run uses `--debug-uselessdata`.
+- **When you need a new cache:** only when something that affects the data changes.  That means the config entries listed in `DATASET_CONFIG_KEYS` in `flyllm/cache.py`: the data files, `categories`, binning, and the choice of features (e.g. `use_raw_kp`, `body_centric_kp`, `global_velocity_only`); the data files themselves (their size or modification time); the code that builds the datasets (the files listed in `DATASET_SOURCE_FILES` in `flyllm/cache.py`); or whether the run uses `--debug-uselessdata`.
   - Changing model or training settings (learning rate, epochs, GPU count, etc.) reuses the existing cache.
   - If a training run can't find its cache, it builds one itself, but that uses up GPU time.
 
@@ -76,7 +76,7 @@ python -m flyllm.launch_build_dataset_cache <config>.json
 Using any Python environment with AnimalPoseForecasting installed, run this from the directory where you want the run's output:
 
 ```bash
-python -m flyllm.launch_train <config>.json -q gpu_h100 --gpus 4 -n 48 \
+python -m cluster.launch_train <config>.json -q gpu_h100 --gpus 4 -n 48 \
     --outdir runs/<run name> \
     --overrideconfig '{"lr_gpu_scaling": "linear", "num_warmup_epochs": 4}'
 ```
@@ -90,7 +90,7 @@ python -m flyllm.launch_train <config>.json -q gpu_h100 --gpus 4 -n 48 \
   - With linear scaling, 4 GPUs reach the same loss per epoch as 1 GPU. That makes the run about 3.8× faster in wall time.
 - "num_warmup_epochs": 4 ramps the learning rate up over the first 4 epochs. The default is 0.
   - You need warmup with linear scaling. Without it, the higher learning rate gets stuck on an early plateau and never recovers.
-- Everything the run writes goes in --outdir: logs, models and figures. That directory must not already exist. The default is a new numbered directory under ./runs/.
+- Everything the run writes goes in --outdir: logs, models and figures. That directory must not already exist. The default is a new numbered directory, ./runs/<config name>_train_run_NN.
 - You can also put "lr_gpu_scaling" and "num_warmup_epochs" in the config instead of passing --overrideconfig.
 
 On H100s, 200 epochs takes about 6.5 h on 1 GPU and about 1.7 h on 4. Validation loss bottoms out around epoch 150–200.

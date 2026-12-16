@@ -41,7 +41,7 @@ import pickle
 import tempfile
 import unittest
 
-import testing_utils  # puts this checkout first on sys.path; must precede the imports below
+from tests import testing_utils  # puts this checkout first on sys.path; must precede the imports below
 
 import numpy as np
 import torch
