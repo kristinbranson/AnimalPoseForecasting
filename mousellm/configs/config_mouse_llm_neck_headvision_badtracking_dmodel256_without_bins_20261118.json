@@ -14,7 +14,7 @@
     "_comment_output_categories": "no loss (and no bin fitting) on motion targets that involve a badly tracked frame",
     "output_categories": ["BadTracking==0"],
 
-    "_comment_bin_edges_absolute": "to be filled in from optimal binning of this config's training data (usertrain + testtrain), with BadTracking frames left out (python -m flyllm.batch_optimal_binning)",
+    "_comment_bin_edges_absolute": "to be filled in from optimal binning of this config's training data (usertrain + testtrain), with BadTracking frames left out (python -m scripts.flyllm.optimal_binning)",
     "bin_edges_absolute": {},
 
     "_comment_d_model": "embedding dimension, smaller than the default 2048",

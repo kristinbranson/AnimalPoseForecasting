@@ -2,7 +2,7 @@
 
 A config's 'animal' entry, 'fly' (the default) or 'mouse', picks the modules that read the config, build
 the datasets and plot the debug figures, so that the binning, dataset-cache and training scripts in
-flyllm/ work for either.
+scripts/flyllm/ work for either.
 """
 import importlib
 import json
@@ -26,7 +26,7 @@ class Animal:
         featangle: whether each pose feature is an angle.
         length_unit: the unit of positions, e.g. 'mm'.
         dataset_source_file_names: source files, relative to the repository root, that build the animal's
-            datasets, beyond the ones all animals share (flyllm.prepare.DATASET_SOURCE_FILES).
+            datasets, beyond the ones all animals share (flyllm.cache.DATASET_SOURCE_FILES).
         debug_plot_kwargs: keyword arguments for flyllm.plotting.initialize_debug_plots and
             update_debug_plots, for the animal's keypoints and features.
     """
