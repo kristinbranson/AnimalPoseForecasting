@@ -77,8 +77,7 @@ Using any Python environment with AnimalPoseForecasting installed, run this from
 
 ```bash
 python -m cluster.launch_train <config>.json -q gpu_h100 --gpus 4 -n 48 \
-    --outdir runs/<run name> \
-    --overrideconfig '{"lr_gpu_scaling": "linear", "num_warmup_epochs": 4}'
+    --outdir runs/<run name>
 ```
 
 - The launcher submits the job with the same python you run it with. So that environment needs to be on a filesystem the compute nodes can see, such as /groups or /nrs, not a local disk.
@@ -86,12 +85,12 @@ python -m cluster.launch_train <config>.json -q gpu_h100 --gpus 4 -n 48 \
   - Each GPU gets its own batch of batch_size samples, so the effective batch is N × batch_size.
   - The default is 1 GPU in gpu_a100.
 - `-n` is the number of slots. Use 12 per GPU, so 48 for 4 GPUs.
-- "lr_gpu_scaling": "linear" multiplies the learning rate by N. The default is "sqrt", which multiplies by √N, so you have to set this.
+- The learning rate is multiplied by N. That is the config's "lr_gpu_scaling", which defaults to "linear". The other choice is "sqrt", which multiplies by √N.
   - With linear scaling, 4 GPUs reach the same loss per epoch as 1 GPU. That makes the run about 3.8× faster in wall time.
-- "num_warmup_epochs": 4 ramps the learning rate up over the first 4 epochs. The default is 0.
+- The learning rate ramps up over the first 4 epochs. That is the config's "num_warmup_epochs", which defaults to 4.
   - You need warmup with linear scaling. Without it, the higher learning rate gets stuck on an early plateau and never recovers.
 - Everything the run writes goes in --outdir: logs, models and figures. That directory must not already exist. The default is a new numbered directory, ./runs/<config name>_train_run_NN.
-- You can also put "lr_gpu_scaling" and "num_warmup_epochs" in the config instead of passing --overrideconfig.
+- To change "lr_gpu_scaling" or "num_warmup_epochs", set them in the config, or pass e.g. `--overrideconfig '{"num_warmup_epochs": 0}'`.
 
 On H100s, 200 epochs takes about 6.5 h on 1 GPU and about 1.7 h on 4. Validation loss bottoms out around epoch 150–200.
 
