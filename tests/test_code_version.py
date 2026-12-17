@@ -9,7 +9,7 @@ import os
 import subprocess
 import tempfile
 
-import testing_utils  # puts this checkout first on sys.path; must precede the imports below
+from tests import testing_utils  # puts this checkout first on sys.path; must precede the imports below
 
 import apf.code_version as code_version
 

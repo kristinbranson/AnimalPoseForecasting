@@ -7,9 +7,9 @@ Trains on all the GPUs CUDA can see, or on the first --gpus of them, with Distri
 per GPU, even for one GPU.  The datasets are loaded first, and then the processes are forked, so they share the
 datasets' memory.  config['batch_size'] is each GPU's batch size, so the effective batch size is that times the
 GPU count, and the learning rate, config['optimizer_args']['lr'], is multiplied by a function of the GPU count
-set by config['lr_gpu_scaling']: 'sqrt' (the default), the square root of the GPU count, the scaling rule for
-Adam-like optimizers (Malladi et al. 2022), or 'linear', the GPU count itself (Goyal et al. 2017), which
-usually needs warmup (config['num_warmup_epochs']).  The GPU count is saved in the models' configs, as
+set by config['lr_gpu_scaling']: 'linear' (the default), the GPU count itself (Goyal et al. 2017), which
+usually needs warmup (config['num_warmup_epochs']), or 'sqrt', the square root of the GPU count, the scaling
+rule for Adam-like optimizers (Malladi et al. 2022).  The GPU count is saved in the models' configs, as
 config['train_gpu_count'], and when restarting from a model file trained on a different number of GPUs or
 with a different rule, the restored learning rate is rescaled to what this run's rule and GPU count give.
 Only rank 0 makes the figures and saves models.
@@ -18,7 +18,7 @@ It refuses to train if this checkout has uncommitted changes, unless --allow-unc
 the version of the code, in the models' configs, as config['code_version'] (apf.code_version.code_version): the
 commit it's at and that commit's time, and, with uncommitted changes, whether there were any and what they were.
 
-Run it as python -m flyllm.batch_train.
+Run it as python -m scripts.flyllm.train.
 """
 
 import argparse
@@ -28,7 +28,7 @@ import math
 import os
 
 from apf.code_version import code_version, describe_code_version
-from apf.lsf import limit_threads_to_lsf_slots
+from cluster.lsf import limit_threads_to_lsf_slots
 
 limit_threads_to_lsf_slots()
 
@@ -49,11 +49,16 @@ from flyllm import animals
 from flyllm.plotting import initialize_debug_plots, initialize_loss_plots, update_debug_plots, update_loss_plots
 from flyllm.prepare import _dataloader_worker_args, init_flyllm, init_model
 
-LOG = logging.getLogger('flyllm.batch_train')
+LOG = logging.getLogger('scripts.flyllm.train')
 
 # The values config['lr_gpu_scaling'] can have, and the learning rate factor each gives for a GPU count
 LR_GPU_SCALING_FUNCTIONS = {'sqrt': math.sqrt, 'linear': float}
 LR_GPU_SCALING_DESCRIPTIONS = {'sqrt': 'the square root of the GPU count', 'linear': 'the GPU count'}
+# The rule used if the config has no lr_gpu_scaling entry
+DEFAULT_LR_GPU_SCALING = 'linear'
+# The rule a model file was trained with if its saved config has no lr_gpu_scaling entry.  Such files are from
+# before the entry was added, when the rule was always sqrt (or there was one GPU, for which the rules agree).
+SAVED_DEFAULT_LR_GPU_SCALING = 'sqrt'
 
 
 def lr_gpu_scale(gpu_count: int, lr_gpu_scaling: str) -> float:
@@ -106,8 +111,8 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
         restartmodelfile: str = restartmodelfile_maybe
         saved_config = torch.load(restartmodelfile, map_location='cpu', mmap=True, weights_only=False).get('config')
         saved_gpu_count = (saved_config or {}).get('train_gpu_count', 1)
-        saved_lr_gpu_scaling = (saved_config or {}).get('lr_gpu_scaling', 'sqrt')
-        lr_scale = (lr_gpu_scale(gpu_count, config.get('lr_gpu_scaling', 'sqrt'))
+        saved_lr_gpu_scaling = (saved_config or {}).get('lr_gpu_scaling', SAVED_DEFAULT_LR_GPU_SCALING)
+        lr_scale = (lr_gpu_scale(gpu_count, config.get('lr_gpu_scaling', DEFAULT_LR_GPU_SCALING))
                     / lr_gpu_scale(saved_gpu_count, saved_lr_gpu_scaling))
         if lr_scale != 1:
             LOG.info(f'{restartmodelfile} was trained on {saved_gpu_count} GPU(s), with {saved_lr_gpu_scaling} '
@@ -164,7 +169,7 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
     if res['optimizer'] is None:
         # train() makes the optimizer, so scale its learning rate for the effective batch size.  The config, which
         # is saved with the models, keeps the unscaled one.
-        lr_gpu_scaling = config.get('lr_gpu_scaling', 'sqrt')
+        lr_gpu_scaling = config.get('lr_gpu_scaling', DEFAULT_LR_GPU_SCALING)
         lr_scale = lr_gpu_scale(gpu_count, lr_gpu_scaling)
         train_args['optimizer_args'] = {**config['optimizer_args'], 'lr': config['optimizer_args']['lr'] * lr_scale}
         LOG.info(f"Learning rate {config['optimizer_args']['lr']} times {lr_scale:.3g}, "

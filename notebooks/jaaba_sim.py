@@ -175,7 +175,7 @@ BRANSONK_CODE_DIR = "/groups/branson/home/bransonk/behavioranalysis/code/AnimalP
 # The 8 models with cached simulations, as (config file, checkpoint file). Nicknames and
 # the first seven entries follow load_sim_data.ipynb; 'alldata' has cached simulations but
 # does not appear there. 'rawkp' was trained and simulated with at most 10 flies per
-# arena: with use_raw_kp set, experiments/flyllm.py drops agent slot 10 and marks videos
+# arena: with use_raw_kp_sensory set, experiments/flyllm.py drops agent slot 10 and marks videos
 # with more than 10 flies invalid, so its track has 10 agent slots and its windows are a
 # subset of the others'. 'short' uses a 64-frame prompt; the others use 512.
 EXPERIMENTS = {

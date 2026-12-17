@@ -1,26 +1,25 @@
 """
-Submit a job to the Janelia cluster that trains a model from a config file with flyllm.batch_train.  Run it as
-python -m flyllm.launch_train.
+Submit a job to the Janelia cluster that trains a model from a config file with scripts.<animal>.train.  Run it
+as python -m cluster.launch_train.
 
 Submits, from the current dir, the equivalent of:
     ssh -A login2 bsub -n <slot count> -gpu "num=<GPU count>" -q <queue> -W <run limit> -P branson -cwd <current dir> \\
         -oo <out dir>/out.txt -eo <out dir>/err.txt \\
-        <python> -m flyllm.batch_train <config file path> --outdir <out dir> \\
+        <python> -m scripts.<animal>.train <config file path> --outdir <out dir> \\
             [--overrideconfig <overrides>] [--debug-uselessdata] [--allow-uncommitted-changes]
 
-where <out dir> is given by the --outdir option (default: <current dir>/runs/<config name>_batch_train_run_NN),
-<queue> by the -q option (default: gpu_a100), <slot count> and <GPU count> by the -n and --gpus options (default:
-12 and 1), <run limit> by the -W option (default: 72:00), and <overrides> by the --overrideconfig option.  In the default <out dir>, <config name> is the config
-file name without .json, and NN is the smallest run index greater than that of any existing
-<config name>_batch_train_run_NN dir or <config name>_batch_train_run_NN.{out.txt,err.txt,ipynb} file in
-<current dir>/runs (created if needed).
+where <animal> is given by the --animal option (default: flyllm), <out dir> by the --outdir option (default:
+<current dir>/runs/<config name>_train_run_NN), <queue> by the -q option (default: gpu_a100), <slot count> and
+<GPU count> by the -n and --gpus options (default: 12 and 1), <run limit> by the -W option (default: 72:00), and
+<overrides> by the --overrideconfig option.  In the default <out dir>, <config name> is the config file name
+without .json, and NN is the smallest run index greater than that of any existing <config name>_train_run_NN dir
+or <config name>_train_run_NN.{out.txt,err.txt,ipynb} file in <current dir>/runs (created if needed).
 
 Training uses all the job's GPUs, one process each, with config['batch_size'] as each GPU's batch size.  Asking
 for all of a node's GPUs and slots (4 and 48 on gpu_a100 nodes) gets the whole node, so that other jobs don't
-affect its speed.  <python> is the running Python, so the job runs in the
-same environment.
+affect its speed.  <python> is the running Python, so the job runs in the same environment.
 
-Refuses to submit if this checkout has uncommitted changes, since flyllm.batch_train would then refuse to train
+Refuses to submit if this checkout has uncommitted changes, since the train script would then refuse to train
 (and checks again when the job starts, in case the code has changed since), unless --allow-uncommitted-changes is
 given, which is passed on to it.
 
@@ -35,8 +34,9 @@ import sys
 from pathlib import Path
 
 from apf.code_version import UncommittedChangesError, code_version
-from apf.lsf import submit_job
+from cluster.lsf import animal_script_module_name, submit_job
 
+DEFAULT_ANIMAL = 'flyllm'
 DEFAULT_QUEUE = 'gpu_a100'
 # 12 slots per GPU is the natural ratio in gpu_a100 and gpu_h100
 DEFAULT_SLOT_COUNT = 12
@@ -62,9 +62,11 @@ def default_out_dir_path(name: str) -> Path:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('configfile', help='config file name')
+    parser.add_argument('--animal', default=DEFAULT_ANIMAL,
+                        help=f'which animal\'s train script to run, scripts.<animal>.train (default: {DEFAULT_ANIMAL})')
     parser.add_argument('--outdir', default=None,
                         help='directory for the job logs and the models and figs dirs, which must not already exist '
-                             '(default: runs/<config name>_batch_train_run_NN)')
+                             '(default: runs/<config name>_train_run_NN)')
     parser.add_argument('-q', '--queue', default=DEFAULT_QUEUE, help=f'LSF queue to submit to (default: {DEFAULT_QUEUE})')
     parser.add_argument('-n', '--slots', type=int, default=DEFAULT_SLOT_COUNT,
                         help=f'number of slots (default: {DEFAULT_SLOT_COUNT})')
@@ -81,13 +83,17 @@ def main():
     args = parser.parse_args()
     if args.overrideconfig is not None and not isinstance(args.overrideconfig, dict):
         parser.error('--overrideconfig must be a JSON dict')
+    try:
+        module_name = animal_script_module_name(args.animal, 'train')
+    except ValueError as e:
+        parser.error(str(e))
     config_file_path = Path(args.configfile).resolve()
     if not config_file_path.exists():
         parser.error(f'config file {config_file_path} does not exist')
     if args.outdir is not None:
         out_dir_path = Path(args.outdir).resolve()
     else:
-        out_dir_path = default_out_dir_path(f'{config_file_path.stem}_batch_train')
+        out_dir_path = default_out_dir_path(f'{config_file_path.stem}_train')
     if out_dir_path.exists():
         parser.error(f'output dir {out_dir_path} already exists')
     try:
@@ -109,7 +115,7 @@ def main():
         '-cwd', str(current_dir_path),
         '-oo', str(out_dir_path / 'out.txt'),
         '-eo', str(out_dir_path / 'err.txt'),
-        sys.executable, '-m', 'flyllm.batch_train', str(config_file_path),
+        sys.executable, '-m', module_name, str(config_file_path),
         '--outdir', str(out_dir_path),
     ]
     if args.debug_uselessdata:

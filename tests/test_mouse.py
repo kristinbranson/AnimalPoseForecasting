@@ -7,7 +7,7 @@ or without pytest as
     python tests/test_mouse.py
 The tests use made-up keypoints, so need no data, trained model or GPU.
 """
-import testing_utils  # puts this checkout first on sys.path; must precede the imports below
+from tests import testing_utils  # puts this checkout first on sys.path; must precede the imports below
 
 import numpy as np
 
@@ -291,7 +291,7 @@ def test_clean_sequence_tracks():
 def test_feature_set_is_in_the_dataset_cache_key():
     """ Configs that differ only in their mouse feature set get different dataset cache keys, so neither loads the
     other's features. """
-    from flyllm.prepare import dataset_cache_key
+    from flyllm.cache import dataset_cache_key
     config = {'animal': 'mouse', 'mouse_feature_set': 'center_bodyvision'}
     key = dataset_cache_key(config, True, True, False)
     other_key = dataset_cache_key({**config, 'mouse_feature_set': 'neck_headvision'}, True, True, False)

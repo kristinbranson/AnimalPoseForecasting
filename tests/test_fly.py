@@ -48,7 +48,7 @@ recomputing z-scored velocities from rounded keypoints amplifies the rounding.
 import copy
 import functools
 
-import testing_utils  # puts this checkout first on sys.path; must precede the imports below
+from tests import testing_utils  # puts this checkout first on sys.path; must precede the imports below
 
 import numpy as np
 

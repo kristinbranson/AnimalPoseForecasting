@@ -1,10 +1,12 @@
-import contextlib
+import logging
 import numpy as np
 import math
 import typing
 import torch
 import apf.distributed as distributed
 from apf.data import weighted_sample
+
+LOG = logging.getLogger(__name__)
 
 def CrossEntropyLossEps(eps=1e-8,**kwargs):
     ce = torch.nn.CrossEntropyLoss(**kwargs)
@@ -639,8 +641,8 @@ class FlattenedDecoderTransformer(torch.nn.Module):
 
 class TransformerModel(torch.nn.Module):
 
-    # Under torch.autocast, the input embedding and this many initial transformer layers are computed in
-    # float32. The embedding is scaled by sqrt(d_model) before the first layer, which makes that layer's
+    # When self.use_autocast is True, the input embedding and this many initial transformer layers are still computed
+    # in float32. The embedding is scaled by sqrt(d_model) before the first layer, which makes that layer's
     # attention logits very large (~1e4), so bf16 rounding there badly distorts the attention and gradients.
     n_float32_layers_under_autocast = 1
 
@@ -649,12 +651,19 @@ class TransformerModel(torch.nn.Module):
                  nlayers: int = 12, dropout: float = 0.1,
                  ntokens_per_timepoint: int = 1,
                  input_idx=None, input_szs=None, embedding_types=None, embedding_params=None,
-                 conv2d_fc_as_linear=True,
                  d_output_discrete=None, nbins=None,
                  dataset_params=None, config=None,
                  decoder_type='linear', # 'diffusion', 'flattened', 'flattened_simple
                  decoder_kwargs=None,
+                 use_autocast: bool = False,
                  ):
+        """
+    Args:
+      use_autocast: If True, forward passes run under torch.autocast with dtype bfloat16, except for the input
+        embedding and the first n_float32_layers_under_autocast transformer layers, which stay float32. This is
+        much faster on recent GPUs. It is set here, and not by the caller of forward, so that a model trained
+        with autocast is always run with it. Weights and outputs are float32 either way.
+    """
         super().__init__()
         self.model_type = 'Transformer'
 
@@ -683,8 +692,7 @@ class TransformerModel(torch.nn.Module):
         # fully-connected layer from input size to d_model
         if input_idx is not None:
             self.encoder = ObsEmbedding(d_model=d_model, input_idx=input_idx, input_szs=input_szs,
-                                        embedding_types=embedding_types, embedding_params=embedding_params,
-                                        conv2d_fc_as_linear=conv2d_fc_as_linear)
+                                        embedding_types=embedding_types, embedding_params=embedding_params)
         else:
             self.encoder = torch.nn.Linear(d_input, d_model)
 
@@ -710,6 +718,7 @@ class TransformerModel(torch.nn.Module):
 
         # store hyperparameters
         self.d_model = d_model
+        self.use_autocast = use_autocast
 
         # dataset parameters
         self.dataset_params = dataset_params
@@ -734,15 +743,16 @@ class TransformerModel(torch.nn.Module):
         of shape (batch_size, seq_len, d_model).
     Returns:
       output Tensor of shape [batch_size, seq_len, ntoken]
+
+    If self.use_autocast is True, runs under torch.autocast with dtype bfloat16, except for the input embedding
+    and the first n_float32_layers_under_autocast transformer layers, which stay float32.
     """
 
-        autocast_on = torch.is_autocast_enabled(src.device.type)
-        nfp32 = self.n_float32_layers_under_autocast if autocast_on else 0
+        def autocast(is_enabled):
+            return torch.autocast(device_type=src.device.type, enabled=is_enabled, dtype=torch.bfloat16)
 
-        with torch.autocast(device_type=src.device.type, enabled=False) if autocast_on else contextlib.nullcontext():
-            if autocast_on:
-                src = src.float()
-
+        # the input embedding is always computed in float32
+        with autocast(False):
             # project input into d_model space, multiple by sqrt(d_model) for reasons?
             src = self.encoder(src) * math.sqrt(self.d_model)
 
@@ -751,39 +761,27 @@ class TransformerModel(torch.nn.Module):
             # the same to have these be combined in a single linear layer
             src = self.pos_encoder(src)
 
-            if return_hidden:
-                hidden_states = []
-            for layer in self.transformer_encoder.layers[:nfp32]:
-                src = layer(src, src_mask=mask, is_causal=is_causal)
-                if return_hidden:
-                    hidden_states.append(src.detach().cpu().numpy())
-
-        # main transformer layers
-        if nfp32 > 0:
-            # remaining layers under autocast; the encoder has no final norm, so this matches transformer_encoder
-            assert self.transformer_encoder.norm is None
-            output = src
-            for layer in self.transformer_encoder.layers[nfp32:]:
+        # main transformer layers; the first n_float32_layers_under_autocast of them are always computed in float32
+        # looping over the layers matches calling transformer_encoder because the encoder has no final norm
+        assert self.transformer_encoder.norm is None
+        output = src
+        hidden_states = []
+        for i, layer in enumerate(self.transformer_encoder.layers):
+            do_use_autocast_for_this_layer = (self.use_autocast and i >= self.n_float32_layers_under_autocast)
+            with autocast(do_use_autocast_for_this_layer):
                 output = layer(output, src_mask=mask, is_causal=is_causal)
-                if return_hidden:
-                    hidden_states.append(output.detach().float().cpu().numpy())
-        elif return_hidden:
-            output = src
-            for layer in self.transformer_encoder.layers:
-                output = layer(
-                    output,
-                    src_mask=mask,
-                    is_causal=is_causal,
-                )
-                hidden_states.append(output.detach().cpu().numpy())
-        else:
-            output = self.transformer_encoder(src, mask=mask, is_causal=is_causal)
+            if return_hidden:
+                hidden_states.append(output.detach().float().cpu().numpy())
 
         # project back to d_output space
-        if gt is not None:
-            output = self.decoder(output, gt=gt)
-        else:
-            output = self.decoder(output)
+        with autocast(self.use_autocast):
+            if gt is not None:
+                output = self.decoder(output, gt=gt)
+            else:
+                output = self.decoder(output)
+
+        # the output is always float32, whether or not autocast was used
+        output = output.float()
 
         if self.is_mixed:
             output_continuous = output[..., :self.d_output_continuous]
@@ -812,8 +810,7 @@ class TransformerModel(torch.nn.Module):
 
 
 class ObsEmbedding(torch.nn.Module):
-    def __init__(self, d_model: int, input_idx, input_szs, embedding_types, embedding_params,
-                 conv2d_fc_as_linear=True):
+    def __init__(self, d_model: int, input_idx, input_szs, embedding_types, embedding_params):
 
         super().__init__()
 
@@ -859,8 +856,7 @@ class ObsEmbedding(torch.nn.Module):
                 channels = [input_channels, ] + params['channels']
                 params = {k1: v for k1, v in params.items() if k1 != 'channels'}
                 encodercurr = ResNet2d(channels, d_model, no_input_channels=no_input_channels, d_input=szcurr,
-                                       single_output=True, transpose=True, fc_as_linear=conv2d_fc_as_linear,
-                                       **params)
+                                       single_output=True, transpose=True, **params)
             else:
                 # consider adding graph networks
                 raise ValueError(f'Unknown embedding type {emb}')
@@ -1119,12 +1115,45 @@ class ResNet1d(torch.nn.Module):
         return x
 
 
+def _apply_linear_layer_over_collapsed_dimensions(layer, features, collapsed_dimensions):
+    """ Applies a linear layer to the channels and the collapsed dimensions of features.
+
+    Args:
+        layer: torch.nn.Linear whose input size is the number of channels times the size of features along each
+            collapsed dimension.
+        features: Tensor of shape (batch_size, channel_count, height, width).
+        collapsed_dimensions: list of the dimensions that are collapsed, where -2 is the height and -1 is the
+            width.
+
+    Returns:
+        Tensor of shape (batch_size, d_output, output_height, output_width), where d_output is the output size of
+        layer. The output height is 1 if the height is collapsed, and height otherwise, and likewise the width.
+    """
+    # Split the height into an output height and a kernel height, and the width likewise. A collapsed dimension is
+    # all kernel, with an output size of 1, and a dimension that is not collapsed is all output, with a kernel
+    # size of 1.
+    batch_size, channel_count, height, width = features.shape
+    is_height_collapsed = -2 in collapsed_dimensions
+    is_width_collapsed = -1 in collapsed_dimensions
+    kernel_height = height if is_height_collapsed else 1
+    kernel_width = width if is_width_collapsed else 1
+    output_height = height // kernel_height
+    output_width = width // kernel_width
+    # Move the channels and the kernel dimensions to the end and flatten them into one
+    split_features = features.reshape(batch_size, channel_count, output_height, kernel_height, output_width,
+                                      kernel_width)
+    linear_input = split_features.permute(0, 2, 4, 1, 3, 5).reshape(
+        batch_size, output_height, output_width, channel_count * kernel_height * kernel_width)
+    linear_output = layer(linear_input)
+    # (batch_size, output_height, output_width, d_output) -> (batch_size, d_output, output_height, output_width)
+    return linear_output.permute(0, 3, 1, 2)
+
+
 class ResNet2d(torch.nn.Module):
     def __init__(self, channels, d_output, d_input=None, no_input_channels=False, single_output=False, transpose=False,
-                 fc_as_linear=True, **kwargs):
+                 **kwargs):
         super().__init__()
         self.channels = channels
-        self.fc_as_linear = fc_as_linear
         self.d_output = d_output
         self.d_input = d_input
         self.no_input_channels = no_input_channels
@@ -1147,52 +1176,45 @@ class ResNet2d(torch.nn.Module):
             self.layers.append(ResidualBlock2d(channels[i], channels[i + 1], **kwargs))
             if d_input is not None:
                 sz = self.layers[-1].compute_output_shape(sz[1:])
+        # self.collapse_dim lists the dimensions (-2 for height, -1 for width) that the output does not have.
+        # self.is_fc_over_collapse_dim says whether self.fc is a linear layer over the channels and those dimensions.
         self.collapse_dim = []
+        self.is_fc_over_collapse_dim = False
         if single_output:
             if d_input is None:
                 self.avg_pool = torch.nn.AdaptiveAvgPool2d(1)
                 self.fc = torch.nn.Linear(channels[-1], d_output)
                 self.collapse_dim = [-2, -1]
             else:
+                # The height and the width are each collapsed if their size was given in d_input
+                is_height_collapsed, is_width_collapsed = is_d_input
+                kernel_height = int(sz[1]) if is_height_collapsed else 1
+                kernel_width = int(sz[2]) if is_width_collapsed else 1
                 self.avg_pool = None
-                k = [1, 1]
-                for i in range(2):
-                    if is_d_input[i]:
-                        k[i] = int(sz[i + 1])
-                        self.collapse_dim.append(-2 + i)
-                self.fc = torch.nn.Conv2d(channels[-1], d_output, k, padding='valid')
+                # This is equivalent to a Conv2d with kernel size (kernel_height, kernel_width) and no padding,
+                # applied to an input whose size equals the kernel size along each dimension in collapse_dim. It is
+                # a Linear because cuDNN picks a very slow kernel for the backward pass of such a convolution.
+                self.fc = torch.nn.Linear(channels[-1] * kernel_height * kernel_width, d_output)
+                # The dimensions that are collapsed, where -2 is the height and -1 is the width
+                height_and_width_dimensions = np.array([-2, -1])
+                self.collapse_dim = height_and_width_dimensions[[is_height_collapsed, is_width_collapsed]].tolist()
+                self.is_fc_over_collapse_dim = True
         else:
             self.avg_pool = None
             self.fc = torch.nn.Conv2d(channels[-1], d_output, 1)
 
-    def _apply_fc(self, x):
-        """ Returns self.fc(x), computed with F.linear when self.fc_as_linear is true and self.fc is a Conv2d
-        whose kernel spans exactly one full input dimension and is 1 along the other, e.g. kernel (1, 72) on
-        input (N, C, T, 72). cuDNN picks a very slow kernel for the backward pass of such a convolution, while
-        the equivalent matrix multiply is fast. The parameters stay those of the Conv2d, so saved model files
-        are unaffected.
-        """
-        fc = self.fc
-        if not self.fc_as_linear or not isinstance(fc, torch.nn.Conv2d) or self.collapse_dim not in ([-1], [-2]):
-            return fc(x)
-        if fc.stride != (1, 1) or fc.dilation != (1, 1) or fc.groups != 1 or fc.padding not in ('valid', (0, 0)):
-            return fc(x)
-        N, C, H, W = x.shape
-        d_out = fc.out_channels
-        if self.collapse_dim == [-1]:
-            if fc.kernel_size != (1, W):
-                return fc(x)
-            # (N, C, H, W) -> (N, H, C*W) @ (C*W, d_out) -> (N, d_out, H, 1)
-            y = torch.nn.functional.linear(x.permute(0, 2, 1, 3).reshape(N, H, C * W),
-                                           fc.weight.reshape(d_out, C * W), fc.bias)
-            return y.permute(0, 2, 1).unsqueeze(-1)
-        else:
-            if fc.kernel_size != (H, 1):
-                return fc(x)
-            # (N, C, H, W) -> (N, W, C*H) @ (C*H, d_out) -> (N, d_out, 1, W)
-            y = torch.nn.functional.linear(x.permute(0, 3, 1, 2).reshape(N, W, C * H),
-                                           fc.weight.reshape(d_out, C * H), fc.bias)
-            return y.permute(0, 2, 1).unsqueeze(-2)
+    def _load_from_state_dict(self,
+                              state_dict,
+                              prefix,
+                              *args,
+                              **kwargs):
+        # Older model files store fc.weight in Conv2d layout, (d_output, channel_count, kernel_height,
+        # kernel_width), from when self.fc was a Conv2d. Flattening the last three dimensions gives the weight of
+        # the equivalent Linear, since the Linear's inputs are in channel, kernel height, kernel width order.
+        weight_key = prefix + 'fc.weight'
+        if self.is_fc_over_collapse_dim and weight_key in state_dict and state_dict[weight_key].ndim == 4:
+            state_dict[weight_key] = state_dict[weight_key].flatten(1)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, x):
 
@@ -1215,10 +1237,14 @@ class ResNet2d(torch.nn.Module):
         if self.avg_pool is not None:
             x = self.avg_pool(x)
             x = torch.flatten(x, 1)
+            x = self.fc(x)
             dimout = -1
-        else:
+        elif self.is_fc_over_collapse_dim:
+            x = _apply_linear_layer_over_collapsed_dimensions(self.fc, x, self.collapse_dim)
             dimout = -3
-        x = self._apply_fc(x)
+        else:
+            x = self.fc(x)
+            dimout = -3
         x = x.reshape(sz0[:dim] + x.shape[dimout:])
         dim_channel = len(sz0[:dim])
         x = torch.squeeze(x, self.collapse_dim)
@@ -1309,6 +1335,18 @@ def get_output_and_attention_weights(model, inputs, mask=None, is_causal=False):
 
 
 def initialize_model(config, train_dataset, device):
+    """ Builds the model described by config, for the data in train_dataset, on device, and returns it with its
+    criterion.
+
+    Also sets torch's float32 matmul precision for the whole process from config['float32_matmul_precision']:
+    'highest' (the default) is full float32, and 'high' allows TF32 on Ampere and newer GPUs, which is much
+    faster. It is set here, and not by the training code, so that training, validation and later evaluation of
+    the model all use the same setting.
+    """
+    float32_matmul_precision = config.get('float32_matmul_precision', 'highest')
+    torch.set_float32_matmul_precision(float32_matmul_precision)
+    LOG.info(f'float32 matmul precision: {float32_matmul_precision}')
+
     # architecture arguments
     MODEL_ARGS = {
         'd_model': config['d_model'],
@@ -1334,7 +1372,6 @@ def initialize_model(config, train_dataset, device):
         MODEL_ARGS['input_idx'], MODEL_ARGS['input_szs'] = train_dataset.get_input_shapes()
         MODEL_ARGS['embedding_types'] = config['obs_embedding_types']
         MODEL_ARGS['embedding_params'] = config['obs_embedding_params']
-        MODEL_ARGS['conv2d_fc_as_linear'] = config.get('conv2d_fc_as_linear', True)
     d_input = train_dataset.d_input
     if train_dataset.flatten:
         MODEL_ARGS['ntokens_per_timepoint'] = train_dataset.ntokens_per_timepoint
@@ -1355,9 +1392,9 @@ def initialize_model(config, train_dataset, device):
 
     # create the model's tensors directly on the device, since initializing the weights of a big model on the CPU
     # takes minutes
-    def construct_model(model_class):
+    def construct_model(model_class, **kwargs):
         with torch.device(device):
-            return model_class(d_input, d_output, **MODEL_ARGS)
+            return model_class(d_input, d_output, **MODEL_ARGS, **kwargs)
 
     if config['modelstatetype'] == 'prob':
         model = construct_model(TransformerStateModel)
@@ -1366,7 +1403,7 @@ def initialize_model(config, train_dataset, device):
         model = construct_model(TransformerBestStateModel)
         criterion = min_causal_criterion
     else:
-        model = construct_model(TransformerModel)
+        model = construct_model(TransformerModel, use_autocast=config.get('use_autocast', False))
 
         if train_dataset.discretize:
             # Before refactor this was: config['weight_discrete'] = len(config['discreteidx']) / nfeatures
@@ -1436,13 +1473,12 @@ def compute_loss(model, dataloader, dataset, device, mask, criterion, config):
             return loss
 
 
-def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocast_dtype=None, input_gt=False):
+def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, input_gt=False):
     """ Average loss of model over all examples in dataloader, in eval mode.
 
-    autocast_dtype: if not None (e.g. torch.bfloat16), runs the model forward pass under torch.autocast
-    with this dtype. The loss itself is always computed in float32.
     input_gt: if True, passes the ground-truth discrete labels to the model (teacher forcing, for the
     flattened decoders).
+    The loss is always computed in float32, whether or not the model uses autocast.
     """
     model.eval()
     with torch.no_grad():
@@ -1452,13 +1488,11 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
         loss_continuous = torch.tensor(0.0).to(device)
         nmask = 0
         for i, example in enumerate(dataloader):
-            with torch.autocast(device_type=device.type, dtype=autocast_dtype, enabled=autocast_dtype is not None):
-                if input_gt:
-                    pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
-                                 gt=example['labels_discrete'].to(device=device))
-                else:
-                    pred = model(example['input'].to(device=device), mask=mask, is_causal=True)
-            pred = pred_to_float32(pred)
+            if input_gt:
+                pred = model(example['input'].to(device=device), mask=mask, is_causal=True,
+                             gt=example['labels_discrete'].to(device=device))
+            else:
+                pred = model(example['input'].to(device=device), mask=mask, is_causal=True)
             loss_curr, loss_discrete_curr, loss_continuous_curr = mixed_causal_criterion(
                 example, pred, weight_discrete=weight_discrete, extraout=True
             )
@@ -1474,15 +1508,6 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, autocas
         loss_discrete = distributed.all_reduce_sum(loss_discrete).item() / nmask
         loss_continuous = distributed.all_reduce_sum(loss_continuous).item() / nmask
         return loss, loss_discrete, loss_continuous
-
-
-def pred_to_float32(pred):
-    """ Casts floating-point tensors in a model prediction (dict or tensor) to float32, e.g. after an
-    autocast forward pass, so that losses are computed in full precision.
-    """
-    def tofloat(v):
-        return v.float() if torch.is_tensor(v) and v.is_floating_point() else v
-    return pred_apply_fun(pred, tofloat)
 
 
 def update_loss_nepochs(loss_epoch, nepochs):

@@ -330,7 +330,7 @@ def load_data(
     valid = np.sum(~np.isnan(Xkp[0, 0]), axis=-2) > 0
 
     # TODO: Remove this hack
-    if config.get('use_raw_kp', False):
+    if config.get('use_raw_kp_sensory', False):
         LOG.warning('ELIMINATING 11th FLY!')
         vidids = np.unique(data['videoidx'])
         for vidid in vidids:
@@ -402,7 +402,7 @@ def make_dataset(
     track = Data('keypoints', Xkp.T, [])
 
     LOG.info('Computing sensory features...')
-    if config.get('use_raw_kp', False):
+    if config.get('use_raw_kp_sensory', False):
         sensory = SensoryRawKP()(track, isdata=isdata)
     else:
         sensory = Sensory()(track, isdata=isdata)

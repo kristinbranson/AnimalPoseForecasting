@@ -3,6 +3,7 @@ Helpers for running under LSF, the job scheduler on the Janelia cluster.  Import
 imported before numpy and torch.
 """
 
+import importlib.util
 import os
 import shlex
 import subprocess
@@ -26,6 +27,21 @@ def limit_threads_to_lsf_slots() -> int | None:
     for name in THREAD_COUNT_VARIABLE_NAMES:
         os.environ[name] = slot_count_str_maybe
     return int(slot_count_str_maybe)
+
+
+def animal_script_module_name(animal: str, script_name: str) -> str:
+    """
+    Returns the name of the module scripts.<animal>.<script_name>, e.g. scripts.flyllm.train, which a job runs
+    with python -m.  Raises ValueError if there is no such module.
+    """
+    module_name = f'scripts.{animal}.{script_name}'
+    try:
+        spec = importlib.util.find_spec(module_name)
+    except ModuleNotFoundError:
+        spec = None
+    if spec is None:
+        raise ValueError(f'No {script_name} script for animal {animal!r}: there is no module {module_name}')
+    return module_name
 
 
 def submit_job(bsub_args: list[str]) -> None:
