@@ -132,23 +132,25 @@ def steps_per_epoch(dataloader: DataLoader, dataset_len: int) -> int:
     return math.ceil(sample_count / dataloader.batch_size)
 
 
-def count_training_steps(train_dataloader: DataLoader, epoch_count: int) -> int:
-    """ The expected number of training steps in epoch_count epochs of train(), starting now.
+def count_training_steps(train_dataloader: DataLoader, epoch_count: float) -> int:
+    """ The expected number of training steps in the next epoch_count epochs of train(), starting now.
 
     train() retiles the training chunks from a random start offset after each epoch, which changes the
     number of chunks, and so of steps, per epoch: by 18% for the MABe22 mice, whose tracks are broken into
     short sessions.  So the first epoch has len(train_dataloader) steps, and each later one the mean over the
-    start offsets.
+    start offsets.  train() lays out both the whole learning rate schedule and its warmup with this.
 
     Args:
         train_dataloader: The training dataloader, whose dataset is tiled for the first epoch.
-        epoch_count: Number of epochs.
+        epoch_count: Number of epochs, possibly fractional, e.g. for a warmup of half an epoch.
 
     Returns:
         The expected number of steps.
     """
     if epoch_count <= 0:
         return 0
+    if epoch_count <= 1:
+        return round(epoch_count * len(train_dataloader))
     counts = chunk_counts_by_start_offset(train_dataloader.dataset)
     mean_steps = np.mean([steps_per_epoch(train_dataloader, int(count)) for count in counts])
     return len(train_dataloader) + round((epoch_count - 1) * mean_steps)
@@ -182,7 +184,8 @@ def train(
         model: Transformer model to be trained
         num_train_epochs: How many times to loop through all examples in the dataset during training.
         num_warmup_epochs: How many epochs, possibly fractional, the learning rate rises linearly over at the start
-            of training, before it falls linearly to 0 at the end.  Only used if train makes the optimizer and
+            of training, before it falls linearly to 0 at the end.  Converted to steps by count_training_steps, as
+            the whole schedule is.  Only used if train makes the optimizer and
             scheduler; a restart keeps the schedule it was trained with.  Defaults to 0, no warmup.
         max_grad_norm: Threshold for clipping gradients during training.
         optimizer_args: Named arguments used for the AdamW optimizer.
@@ -242,7 +245,7 @@ def train(
     LOG.info(f'Expecting {num_training_steps} training steps over {num_train_epochs - start_epoch} epochs, '
              f'{len(train_dataloader)} in the first')
     if optimizer is None or lr_scheduler is None:
-        num_warmup_steps = round(num_warmup_epochs * len(train_dataloader))
+        num_warmup_steps = count_training_steps(train_dataloader, num_warmup_epochs)
         if num_warmup_steps > 0:
             LOG.info(f'Warming up the learning rate over {num_warmup_steps} steps ({num_warmup_epochs} epochs)')
         optimizer, lr_scheduler = init_optimizer(num_training_steps, model, optimizer_args, num_warmup_steps)

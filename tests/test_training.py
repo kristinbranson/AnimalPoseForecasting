@@ -1,4 +1,5 @@
-"""Checks of apf/training.py's count of the training steps, which the learning rate schedule is laid out over.
+"""Checks of apf/training.py's count of the training steps, which the learning rate schedule and its warmup are
+laid out over.
 
 Run from the repository root with
     python -m pytest tests/test_training.py
@@ -91,7 +92,8 @@ def test_steps_per_epoch_matches_dataloader_length():
 
 def test_training_step_count():
     """count_training_steps gives the first epoch's steps plus the mean over the start offsets for each
-    later epoch, which is what the learning rate schedule needs to end at 0 on train()'s last step."""
+    later epoch, which is what the learning rate schedule needs to end at 0 on train()'s last step.  A
+    fractional epoch count, as a warmup can have, gives that fraction of the epoch it ends in."""
     dataset = chunk_dataset(with_mask=True)
     dataloader = torch.utils.data.DataLoader(dataset, batch_size=5, sampler=distributed.ShardedSampler(dataset, True))
     first_epoch_steps = len(dataloader)
@@ -102,6 +104,11 @@ def test_training_step_count():
     dataset.recompute_chunk_indices(0)
     assert count_training_steps(dataloader, 1) == first_epoch_steps
     assert count_training_steps(dataloader, 101) == first_epoch_steps + round(100 * np.mean(later_epoch_steps))
+    assert count_training_steps(dataloader, 0) == 0
+    assert count_training_steps(dataloader, 0.5) == round(0.5 * first_epoch_steps)
+    assert count_training_steps(dataloader, 4) == first_epoch_steps + round(3 * np.mean(later_epoch_steps))
+    assert count_training_steps(dataloader, 2.5) == first_epoch_steps + round(1.5 * np.mean(later_epoch_steps))
+    assert np.mean(later_epoch_steps) != first_epoch_steps, 'the test needs later epochs to differ from the first'
 
 
 if __name__ == '__main__':
