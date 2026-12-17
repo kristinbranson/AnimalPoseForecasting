@@ -40,12 +40,27 @@ The mouse data is the MABe22 mouse triplets (https://data.caltech.edu/records/rd
 python -m mousellm.convert_mabe22 --indir <MABe22 mouse dir> --outdir <out dir>
 ```
 
-- This pools the sequences of all four keypoint files and splits them at random, by sequence, into `train.npz`, `val.npz` and `test.npz`, 80/10/10.  `splits.json` lists the sequences in each.
-- It fills keypoint gaps of up to 5 frames, and starts a new track wherever a mouse jumps or flips.  The docstring has the details.
-- Positions are in cm.  The arena's place and size in the image vary between videos and aren't known for the pose-only files, so one pixel-to-cm factor is used throughout, and the mouse model has no wall features.
-- The defaults read from and write to `/nrs/branson/AnimalPoseForecasting`.  It takes about 3 min.
+- MABe22 has four keypoint files: two with videos and two that are pose only.  By default the sequences of the two pose-only files are split at random, by sequence, into `train.npz`, `val.npz` and `test.npz`, 80/10/10.  `--split-files` picks other files to split.  `splits.json` lists the sequences in each split, and records the settings and the version of the code.
+- It fills keypoint gaps of up to 5 frames, and starts a new track wherever a mouse jumps or flips.
+  - `--remove-outliers` first removes keypoints that glitch away from the body for a few frames, where the gap can then be filled.
+  - `--max-wmd-fill-n-frames N` leaves unfilled the gaps that overlap a stretch of more than N frames in which the whole mouse is missing.
+  - The docstring has the details.
+- Positions are in cm, with one pixel-to-cm factor throughout.
+- It estimates each sequence's arena, the box of its walls, and saves it with the data (`mousellm/arena.py`).  The arena's place in the image varies by a few cm between experiments.  It is measured in the videos, and each sequence is matched to one of those arenas by where its keypoints fall, so `--indir` needs the videos as well as the keypoint files.
+- The defaults read from and write to `/nrs/branson/AnimalPoseForecasting`.  With outlier removal it takes under 20 min.
+- It refuses to run if the code has uncommitted changes, unless `--allow-uncommitted-changes` is given, as training does.
 
-The mouse model's pose is body-centric keypoints, and its sensory inputs are vision and touch of the other two mice (`mousellm/features.py`, `experiments/mouse.py`).
+Two scripts in `sandbox/` regroup the cleaned data into MABe22's own splits and labels.  They need cleaned data that has all four files' sequences, so convert with all four named in `--split-files`:
+
+- `sandbox/mouse_mabe22_splits.py` writes `usertrain.npz`, `testtrain.npz`, `test1.npz` and `test2.npz` for each MABe22 challenge round, with the challenge's labels as categories.
+- `sandbox/mouse_bad_tracking.py --add` then adds a `BadTracking` category to the round-1 files, and writes `combined.npz`, the user-train and test-train sequences together, for training.  A config can leave the flagged frames out of the loss with `"output_categories": ["BadTracking==0"]`.
+
+The mouse model's pose is body-centric keypoints.  Its sensory inputs are vision and touch of the other two mice and vision of the arena walls (`mousellm/features.py`, `experiments/mouse.py`).  A config's `"mouse_feature_set"` picks which keypoints those are made from, one of `FEATURE_SETS` in `mousellm/config.py`:
+
+- `center_bodyvision` (the default): the body frame's origin is the center keypoint, and vision faces the body heading.
+- `neck_headvision`: the origin is the neck, vision faces where the head points, and there is also each keypoint's distance to the nearest wall.
+
+The config's `obs_embedding_types` sets how each sensory input is embedded; one it doesn't name gets a fully connected embedding.  The default mouse config names only vision and touch of the other mice, so to embed wall vision as the other mice's vision is, add `"wall_vision": "conv2d"` there.
 
 ### Launching an optimal-binning job
 
