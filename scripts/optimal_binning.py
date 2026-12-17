@@ -1,6 +1,6 @@
 """
 Find optimal bin edges for the discretized outputs of a config, as notebooks/flyllm_optimal_binning.py does, but as
-a script that runs headless.  Run it as python -m scripts.flyllm.optimal_binning.  Works for any animal
+a script that runs headless.  Run it as python -m scripts.optimal_binning.  Works for any animal
 (flyllm/animals.py).
 
 Unlike the notebook, uses the config's own categories (the notebook overrides them to ['courtship']); pass
@@ -39,7 +39,7 @@ from flyllm import animals, optimal_binning
 from flyllm.animals import Animal
 from flyllm.prepare import init_config
 
-LOG = logging.getLogger('scripts.flyllm.optimal_binning')
+LOG = logging.getLogger('scripts.optimal_binning')
 
 
 def save_figure(fig, file_path_without_extension: str):

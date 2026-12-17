@@ -32,7 +32,7 @@ For each variant, the flow diagram (left) shows how data is transformed, and the
 
 ### Using the MABe22 mouse data
 
-The binning, feature-cache and training scripts below work for flies or mice.  A config's `"animal"` entry, `"fly"` (the default) or `"mouse"`, picks the code that reads it and builds its datasets (`flyllm/animals.py`).  A mouse config fills in its defaults from `mousellm/config_mouse_llm_default.json`, so it need only set `"animal": "mouse"` and whatever differs from them.  Launch them as below, leaving the launchers' `--animal` option at its default: the scripts it picks, in `scripts/flyllm/`, handle both animals.
+The binning, feature-cache and training scripts below work for flies or mice.  A config's `"animal"` entry, `"fly"` (the default) or `"mouse"`, picks the code that reads it and builds its datasets (`flyllm/animals.py`).  A mouse config fills in its defaults from `mousellm/config_mouse_llm_default.json`, so it need only set `"animal": "mouse"` and whatever differs from them.
 
 The mouse data is the MABe22 mouse triplets (https://data.caltech.edu/records/rdsa8-rde65).  The data goes through three stages: the **MABe22 files**, the downloaded keypoint files, in pixels; the **cleaned data**, the files APF reads, made from them; and the **feature cache**, the features computed from the cleaned data for a config, which training reads (below).  To make the cleaned data from the MABe22 files:
 

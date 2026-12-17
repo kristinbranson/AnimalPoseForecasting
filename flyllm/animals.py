@@ -2,7 +2,7 @@
 
 A config's 'animal' entry, 'fly' (the default) or 'mouse', picks the modules that read the config, build
 the datasets and plot the debug figures, so that the binning, dataset-cache and training scripts in
-scripts/flyllm/ work for either.
+scripts/ work for either.
 """
 import importlib
 import json

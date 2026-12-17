@@ -155,6 +155,6 @@
     },
     "_comment_test_batch_size": "test batch size",
     "test_batch_size": 256,
-    "_comment_bin_edges_absolute": "bin edges for each discretized label, keyed by feature index, from optimal binning (scripts/flyllm/optimal_binning.py). Empty means bins are fit from the data",
+    "_comment_bin_edges_absolute": "bin edges for each discretized label, keyed by feature index, from optimal binning (scripts/optimal_binning.py). Empty means bins are fit from the data",
     "bin_edges_absolute": {}
 }

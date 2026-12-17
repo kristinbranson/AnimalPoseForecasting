@@ -18,7 +18,7 @@ It refuses to train if this checkout has uncommitted changes, unless --allow-unc
 the version of the code, in the models' configs, as config['code_version'] (apf.code_version.code_version): the
 commit it's at and that commit's time, and, with uncommitted changes, whether there were any and what they were.
 
-Run it as python -m scripts.flyllm.train.
+Run it as python -m scripts.train.
 """
 
 import argparse
@@ -49,7 +49,7 @@ from flyllm import animals
 from flyllm.plotting import initialize_debug_plots, initialize_loss_plots, update_debug_plots, update_loss_plots
 from flyllm.prepare import _dataloader_worker_args, init_flyllm, init_model
 
-LOG = logging.getLogger('scripts.flyllm.train')
+LOG = logging.getLogger('scripts.train')
 
 # The values config['lr_gpu_scaling'] can have, and the learning rate factor each gives for a GPU count
 LR_GPU_SCALING_FUNCTIONS = {'sqrt': math.sqrt, 'linear': float}
