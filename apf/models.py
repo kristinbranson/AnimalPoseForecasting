@@ -3,6 +3,7 @@ import numpy as np
 import math
 import typing
 import torch
+import apf.distributed as distributed
 from apf.data import weighted_sample
 
 LOG = logging.getLogger(__name__)
@@ -1389,15 +1390,20 @@ def initialize_model(config, train_dataset, device):
 
         MODEL_ARGS['decoder_kwargs'] = config['decoder_kwargs']
 
+    # create the model's tensors directly on the device, since initializing the weights of a big model on the CPU
+    # takes minutes
+    def construct_model(model_class, **kwargs):
+        with torch.device(device):
+            return model_class(d_input, d_output, **MODEL_ARGS, **kwargs)
+
     if config['modelstatetype'] == 'prob':
-        model = TransformerStateModel(d_input, d_output, **MODEL_ARGS).to(device)
+        model = construct_model(TransformerStateModel)
         criterion = prob_causal_criterion
     elif config['modelstatetype'] == 'min':
-        model = TransformerBestStateModel(d_input, d_output, **MODEL_ARGS).to(device)
+        model = construct_model(TransformerBestStateModel)
         criterion = min_causal_criterion
     else:
-        model = TransformerModel(d_input, d_output, use_autocast=config.get('use_autocast', False),
-                                 **MODEL_ARGS).to(device)
+        model = construct_model(TransformerModel, use_autocast=config.get('use_autocast', False))
 
         if train_dataset.discretize:
             # Before refactor this was: config['weight_discrete'] = len(config['discreteidx']) / nfeatures
@@ -1496,9 +1502,11 @@ def compute_loss_mixed(model, dataloader, device, mask, weight_discrete, input_g
             loss_discrete += loss_discrete_curr
             loss_continuous += loss_continuous_curr
 
-        loss = loss.item() / nmask
-        loss_discrete = loss_discrete.item() / nmask
-        loss_continuous = loss_continuous.item() / nmask
+        # in apf.distributed.run_on_gpus processes, each has a share of the batches, so sum over them
+        nmask = distributed.all_reduce_sum(torch.as_tensor(nmask, dtype=torch.float64, device=device)).item()
+        loss = distributed.all_reduce_sum(loss).item() / nmask
+        loss_discrete = distributed.all_reduce_sum(loss_discrete).item() / nmask
+        loss_continuous = distributed.all_reduce_sum(loss_continuous).item() / nmask
         return loss, loss_discrete, loss_continuous
 
 

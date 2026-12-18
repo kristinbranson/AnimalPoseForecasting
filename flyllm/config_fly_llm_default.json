@@ -79,6 +79,10 @@
 
     "_comment_num_train_epochs": "total number of training epochs",
     "num_train_epochs": 100,
+    "_comment_num_warmup_epochs": "number of epochs, possibly fractional, over which the learning rate rises linearly to its full value at the start of training",
+    "num_warmup_epochs": 4,
+    "_comment_lr_gpu_scaling": "how the learning rate scales with the number of GPUs trained on, whose batches add up to the effective batch size: sqrt, times the square root of the GPU count, or linear, times the GPU count, which usually needs warmup",
+    "lr_gpu_scaling": "linear",
 
     "_comment_optimizer_args": "dict containing gradient descent parameters",
     "optimizer_args": {"lr": 5e-5, "betas": [0.9,0.999], "eps": 1e-8},
@@ -146,7 +150,7 @@
     "use_sdpa_math_kernel": true,
 
     "_comment_num_workers": "number of background worker processes for the training and validation DataLoaders (0 = load in the main process)",
-    "num_workers": 4,
+    "num_workers": 2,
 
     "_comment_dataset_cache_dir": "directory for caching the preprocessed training and validation datasets, so later runs with the same data config load them instead of rebuilding them (relative paths are relative to the working directory). null = no caching.",
     "dataset_cache_dir": "/nrs/branson/AnimalPoseForecasting/dataset-cache"

@@ -7,7 +7,12 @@ import copy
 import logging
 from typing import Callable
 import time
+import numpy as np
+import torch.distributed as dist
 from torch.nn.attention import SDPBackend, sdpa_kernel
+from torch.nn.parallel import DistributedDataParallel
+
+import apf.distributed as distributed
 
 from apf.models import (
     sanity_check_temporal_dep,
@@ -20,27 +25,75 @@ from apf.io import save_model
 LOG = logging.getLogger(__name__)
 
 
-def init_optimizer(num_training_steps: int, model: TransformerModel, optimizer_args: dict = {}) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
+class WarmupLinearDecay:
+    """ Learning rate factor for step: rises linearly over the first num_warmup_steps steps, from
+    1/num_warmup_steps to 1, then falls linearly to 0 at num_training_steps.  With no warmup steps, it's the
+    same as LinearLR(start_factor=1, end_factor=0).  It's a class rather than a function so that LambdaLR's
+    state_dict saves its step counts, and a restart gets the schedule it was trained with.
+    """
+    def __init__(self, num_warmup_steps: int, num_training_steps: int):
+        self.num_warmup_steps = num_warmup_steps
+        self.num_training_steps = num_training_steps
+
+    def __call__(self, step: int) -> float:
+        if step < self.num_warmup_steps:
+            return (step + 1) / self.num_warmup_steps
+        return max(0., (self.num_training_steps - step) / max(1, self.num_training_steps - self.num_warmup_steps))
+
+
+class WarmupLinearLR(torch.optim.lr_scheduler.LambdaLR):
+    """ LambdaLR with a WarmupLinearDecay schedule, which also loads the state of the LinearLR(start_factor=1,
+    end_factor=0) that init_optimizer made before there was warmup, so older checkpoints can still be restarted.
+    """
+    def __init__(self, optimizer: torch.optim.Optimizer, num_warmup_steps: int, num_training_steps: int):
+        super().__init__(optimizer, WarmupLinearDecay(num_warmup_steps, num_training_steps))
+
+    def load_state_dict(self, state_dict: dict) -> None:
+        if 'lr_lambdas' not in state_dict:
+            # a LinearLR's state.  Its schedule is a WarmupLinearDecay with no warmup over its total_iters.
+            schedule = {'num_warmup_steps': 0, 'num_training_steps': state_dict['total_iters']}
+            state_dict = {k: v for k, v in state_dict.items() if k not in ('start_factor', 'end_factor', 'total_iters')}
+            state_dict['lr_lambdas'] = [dict(schedule) for _ in self.lr_lambdas]
+        super().load_state_dict(state_dict)
+
+
+def init_optimizer(num_training_steps: int, model: TransformerModel, optimizer_args: dict = {},
+                   num_warmup_steps: int = 0) -> tuple[torch.optim.Optimizer, torch.optim.lr_scheduler.LambdaLR]:
     """ Initializes AdamW optimizer and linear learning rate scheduler.
 
     Args:
         num_training_steps: Total number of training steps that will be taken.
         optimizer_args: Named arguments used for the AdamW optimizer.
+        num_warmup_steps: Number of steps over which the learning rate rises linearly to its full value, at the
+            start of the num_training_steps.  Defaults to 0, no warmup.
     Returns:
         optimizer: AdamW optimizer
-        lr_scheduler: Linear learning rate scheduler
+        lr_scheduler: Linear learning rate scheduler: warmup, then a linear decay to 0 at num_training_steps
     """
     # Optimizer
     optimizer = torch.optim.AdamW(model.parameters(), **optimizer_args)
-    lr_scheduler = torch.optim.lr_scheduler.LinearLR(optimizer, start_factor=1., end_factor=0.,
-                                                    total_iters=num_training_steps)
+    lr_scheduler = WarmupLinearLR(optimizer, num_warmup_steps, num_training_steps)
     return optimizer, lr_scheduler
+
+def scale_learning_rate(optimizer: torch.optim.Optimizer, lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
+                        factor: float) -> None:
+    """ Multiplies the learning rate of every optimizer param group by factor, now and for the rest of the
+    schedule, e.g. after restoring them from a checkpoint trained with a different GPU count.  Modifies optimizer
+    and lr_scheduler in place. """
+    for group in optimizer.param_groups:
+        group['lr'] *= factor
+        if 'initial_lr' in group:
+            group['initial_lr'] *= factor
+    lr_scheduler.base_lrs = [lr * factor for lr in lr_scheduler.base_lrs]
+    lr_scheduler._last_lr = [group['lr'] for group in optimizer.param_groups]
+
 
 def train(
         train_dataloader: DataLoader | None = None,
         val_dataloader: DataLoader | None = None,
         model: TransformerModel | None = None,
         num_train_epochs: int | None = None,
+        num_warmup_epochs: float = 0,
         max_grad_norm: float | None = None,
         optimizer_args: dict | None = None,
         loss_epoch: dict | None = None,
@@ -62,6 +115,9 @@ def train(
         val_dataloader: Dataloader usef for validation.
         model: Transformer model to be trained
         num_train_epochs: How many times to loop through all examples in the dataset during training.
+        num_warmup_epochs: How many epochs, possibly fractional, the learning rate rises linearly over at the start
+            of training, before it falls linearly to 0 at the end.  Only used if train makes the optimizer and
+            scheduler; a restart keeps the schedule it was trained with.  Defaults to 0, no warmup.
         max_grad_norm: Threshold for clipping gradients during training.
         optimizer_args: Named arguments used for the AdamW optimizer.
         loss_epoch: Keeps track of training and validation losses. If None, initializes a new structure.
@@ -86,22 +142,47 @@ def train(
             training, but it is slower than the fused kernels PyTorch otherwise chooses, and stores the full
             attention matrix. Defaults to True.
 
+    In a process started by apf.distributed.run_on_gpus, trains with DistributedDataParallel, together with the
+    other processes: model must be on this process's GPU, and the dataloaders should sample with
+    apf.distributed.ShardedSampler, so each process gets its share of each epoch.  Each training step's
+    gradients are averaged over the processes, so the effective batch size is the processes' batch sizes
+    summed.  Losses are summed over all the processes' batches.  Each process has a unique 'rank', r, which is an
+    integer on [0,n), n the number of GPUs in use.  The process with rank r is defined to be the process using
+    GPU r.  The rank-0 process is the one tasked with doing things that should only be done by one process.  This
+    includes calling the hooks, saving models, and returning the best model; the other ranks return model as
+    best_model.  Outside of run_on_gpus, trains in this process alone, as before.
+
     Returns:
         model: Model after training on all epochs
         best_model: Model with the lowest validation loss
         losses: Stores losses per epoch for continuous, discrete, and combined objectives for training and validation.
     """
     device = next(model.parameters()).device
+    is_rank0 = distributed.rank() == 0
 
     if model.use_autocast:
         LOG.info('Using autocast')
     if not isinstance(val_epoch, int) or isinstance(val_epoch, bool) or val_epoch < 1:
         raise ValueError(f'val_epoch must be an integer >= 1, but is {val_epoch}')
 
+    # train_model is used only for the training forward passes, and to set training mode.  They go through DDP,
+    # which averages the gradients over the processes in backward().  model is used for everything else:
+    # validation, the hooks, gradient clipping, saving, and the return values.  Validation uses model, since DDP
+    # syncs the batch norm buffers in some forward passes, and the processes can have different numbers of
+    # validation batches.  The rest use it because the DDP wrapper lacks the model's own attributes and methods,
+    # and its state dict keys are prefixed with 'module.'.  On one GPU, train_model is model.
+    if dist.is_initialized():
+        train_model = DistributedDataParallel(model, device_ids=[device.index])
+    else:
+        train_model = model
+
     # Optimizer
     num_training_steps = num_train_epochs * len(train_dataloader)
     if optimizer is None or lr_scheduler is None:
-        optimizer, lr_scheduler = init_optimizer(num_training_steps, model, optimizer_args)
+        num_warmup_steps = round(num_warmup_epochs * len(train_dataloader))
+        if num_warmup_steps > 0:
+            LOG.info(f'Warming up the learning rate over {num_warmup_steps} steps ({num_warmup_epochs} epochs)')
+        optimizer, lr_scheduler = init_optimizer(num_training_steps, model, optimizer_args, num_warmup_steps)
 
     # Criterion
     criterion = mixed_causal_criterion
@@ -141,7 +222,7 @@ def train(
     d_continuous = train_dataloader.dataset.d_output_continuous
     weight_discrete = d_discrete / (d_discrete + d_continuous)
     LOG.info(f"weight_discrete = {weight_discrete}")
-    progress_bar = tqdm.tqdm(range(num_training_steps), file=sys.stdout)
+    progress_bar = tqdm.tqdm(range(num_training_steps), file=sys.stdout, disable=not is_rank0)
     best_model = model
     best_epoch = None
     best_val_loss = 10000
@@ -150,7 +231,10 @@ def train(
         LOG.info('Using the math SDPA kernel for attention')
     with sdpa_kernel(SDPBackend.MATH) if use_sdpa_math_kernel else contextlib.nullcontext():
         for epoch in range(start_epoch, num_train_epochs):
-            model.train()
+            # sets model too, since it's a submodule of train_model
+            train_model.train()
+            if hasattr(train_dataloader.sampler, 'set_epoch'):
+                train_dataloader.sampler.set_epoch(epoch)
             tr_loss = torch.tensor(0.0).to(device)
             tr_loss_discrete = torch.tensor(0.0).to(device)
             tr_loss_continuous = torch.tensor(0.0).to(device)
@@ -158,10 +242,10 @@ def train(
             nmask_train = 0
             for step, example in enumerate(train_dataloader):
                 if model.input_gt_for_training:
-                    pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
-                                 gt=example['labels_discrete'].to(device=device))
+                    pred = train_model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal,
+                                       gt=example['labels_discrete'].to(device=device))
                 else:
-                    pred = model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal)
+                    pred = train_model(example['input'].to(device=device), mask=train_src_mask, is_causal=is_causal)
                 loss, loss_discrete, loss_continuous = criterion(
                     example, pred, weight_discrete=weight_discrete, extraout=True
                 )
@@ -181,9 +265,16 @@ def train(
                 lr_scheduler.step()
                 model.zero_grad()
 
-                if end_iter_hook is not None:
+                if end_iter_hook is not None and is_rank0:
                     end_iter_hook(model=model, step=step, example=example,
                                 predfn=lambda input: model.output(input, mask=train_src_mask, is_causal=is_causal))
+
+            # sum the losses over the processes
+            tr_loss = distributed.all_reduce_sum(tr_loss)
+            tr_loss_discrete = distributed.all_reduce_sum(tr_loss_discrete)
+            tr_loss_continuous = distributed.all_reduce_sum(tr_loss_continuous)
+            nmask_train = distributed.all_reduce_sum(torch.as_tensor(nmask_train, dtype=torch.float64,
+                                                                      device=device)).item()
 
             # update progress bar
             stat = {'train loss': tr_loss.item() / nmask_train, 'last val loss': last_val_loss, 'epoch': epoch}
@@ -206,15 +297,15 @@ def train(
                                        input_gt=model.input_gt_for_training)
                 last_val_loss = loss_epoch['val'][epoch].item()
 
-            if end_epoch_hook is not None:
+            if end_epoch_hook is not None and is_rank0:
                 end_epoch_hook(model=model, epoch=epoch, loss_epoch=loss_epoch)
 
-            if do_val and last_val_loss < best_val_loss:
+            if do_val and last_val_loss < best_val_loss and is_rank0:
                 best_model = copy.deepcopy(model)
                 best_epoch = epoch
                 best_val_loss = last_val_loss
 
-            if ((epoch + 1) % save_epoch == 0) or (epoch == num_train_epochs - 1):
+            if (((epoch + 1) % save_epoch == 0) or (epoch == num_train_epochs - 1)) and is_rank0:
                 savefile = f'{savefilestr}_epoch{epoch + 1}.pth'
                 print(f'Saving to file {savefile}')
                 save_model(savefile, model,
@@ -223,10 +314,13 @@ def train(
                             loss=loss_epoch)
 
             # if np.mod(epoch + 1, 5) == 0:
-            train_dataloader.dataset.recompute_chunk_indices()
+            # rank 0 picks the random offset, so that all the processes' datasets have the same chunks
+            start_offset = distributed.broadcast_int(np.random.randint(train_dataloader.dataset.context_length),
+                                                     device)
+            train_dataloader.dataset.recompute_chunk_indices(start_offset=start_offset)
 
     # save best model
-    if best_epoch is not None:
+    if best_epoch is not None and is_rank0:
         savefile = f'{savefilestr}_bestepoch{best_epoch + 1}.pth'
         print(f'Saving best model to file {savefile}')
         save_model(savefile, best_model,
