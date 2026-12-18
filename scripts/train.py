@@ -1,7 +1,7 @@
 """
-Train a fly forecasting model from a config file, as notebooks/train_fly_llm.py does, but as a script.  Model
-checkpoints go to <out dir>/models.  The debug and loss figures are saved as PNG files in <out dir>/figs,
-overwritten each time they're updated.
+Train a forecasting model of any animal (flyllm/animals.py) from a config file, as notebooks/train_fly_llm.py
+does for flies, but as a script.  Model checkpoints go to <out dir>/models.  The debug and loss figures are
+saved as PNG files in <out dir>/figs, overwritten each time they're updated.
 
 Trains on all the GPUs CUDA can see, or on the first --gpus of them, with DistributedDataParallel, one process
 per GPU, even for one GPU.  The datasets are loaded first, and then the processes are forked, so they share the
@@ -14,7 +14,11 @@ config['train_gpu_count'], and when restarting from a model file trained on a di
 with a different rule, the restored learning rate is rescaled to what this run's rule and GPU count give.
 Only rank 0 makes the figures and saves models.
 
-Run it as python -m scripts.flyllm.train.
+It refuses to train if this checkout has uncommitted changes, unless --allow-uncommitted-changes is given, and saves
+the version of the code, in the models' configs, as config['code_version'] (apf.code_version.code_version): the
+commit it's at and that commit's time, and, with uncommitted changes, whether there were any and what they were.
+
+Run it as python -m scripts.train.
 """
 
 import argparse
@@ -23,6 +27,7 @@ import logging
 import math
 import os
 
+from apf.code_version import code_version, describe_code_version
 from cluster.lsf import limit_threads_to_lsf_slots
 
 limit_threads_to_lsf_slots()
@@ -40,10 +45,11 @@ from torch.utils.data import DataLoader
 import apf.distributed as distributed
 import apf.utils as utils
 from apf.training import scale_learning_rate, train
+from flyllm import animals
 from flyllm.plotting import initialize_debug_plots, initialize_loss_plots, update_debug_plots, update_loss_plots
 from flyllm.prepare import _dataloader_worker_args, init_flyllm, init_model
 
-LOG = logging.getLogger('scripts.flyllm.train')
+LOG = logging.getLogger('scripts.train')
 
 # The values config['lr_gpu_scaling'] can have, and the learning rate factor each gives for a GPU count
 LR_GPU_SCALING_FUNCTIONS = {'sqrt': math.sqrt, 'linear': float}
@@ -118,14 +124,15 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
     criterion = res['criterion']
     loss_epoch = res['loss_epoch']
 
-    run_name = f"fly{res['modeltype_str']}_{res['model_savetime']}"
+    animal = animals.config_animal(config)
+    run_name = f"{animal.name}{res['modeltype_str']}_{res['model_savetime']}"
 
     # the figures, on rank 0 only
     if rank == 0:
         fig_file_path_prefix = os.path.join(out_fig_dir_path, run_name)
 
         # debug and loss plots, as in the notebook
-        debug_params = {}
+        debug_params = dict(animal.debug_plot_kwargs)
         # if contextl is long, still just look at samples from the first 64 frames
         if config['contextl'] > 64:
             debug_params['tsplot'] = np.round(np.linspace(0, 64, 5)).astype(int)
@@ -189,6 +196,8 @@ def main():
     parser.add_argument('--debug-uselessdata', action='store_true',
                         help='train on a small subset of the data, for quick debugging runs')
     parser.add_argument('--outdir', default='.', help='directory for the models and figs dirs (default: .)')
+    parser.add_argument('--allow-uncommitted-changes', action='store_true',
+                        help='train even if the code has uncommitted changes, which are then saved with the models')
     parser.add_argument('--gpus', type=int, default=None,
                         help='number of GPUs to train on (default: all the GPUs CUDA can see)')
     args = parser.parse_args()
@@ -196,6 +205,9 @@ def main():
         parser.error('--overrideconfig must be a JSON dict')
 
     logging.basicConfig(level=logging.INFO)
+    # before anything slow, and raises if there are uncommitted changes
+    version = code_version(allow_uncommitted_changes=args.allow_uncommitted_changes)
+    LOG.info(f'Code at {describe_code_version(version)}')
     out_dir_path = os.path.abspath(args.outdir)
     out_model_dir_path = os.path.join(out_dir_path, 'models')
     out_fig_dir_path = os.path.join(out_dir_path, 'figs')
@@ -209,6 +221,8 @@ def main():
                       debug_uselessdata=args.debug_uselessdata, overrideconfig=args.overrideconfig, doinitmodel=False)
     if not res['success']:
         raise RuntimeError('init_flyllm failed')
+    # saved with the models, via model.config
+    res['config']['code_version'] = version
     gpu_count = args.gpus if args.gpus is not None else torch.cuda.device_count()
     LOG.info(f'Training on {gpu_count} GPU(s), with an effective batch size of '
              f'{gpu_count * res["config"]["batch_size"]}')

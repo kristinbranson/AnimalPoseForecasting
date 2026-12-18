@@ -7,7 +7,7 @@ import pathlib
 import logging
 import tqdm
 
-from apf.data import flip_agents, filter_data_by_categories, load_raw_npz_data
+from apf.data import flip_agents, flip_arena_bounds, filter_data_by_categories, load_raw_npz_data
 from apf.utils import tic, toc
 
 DOTIME = False
@@ -386,6 +386,20 @@ def compute_scale_all_agents(data, compute_scale_per_agent):
     return scale_per_agent
 
 
+def flipped_track_ids(ids: np.ndarray, maxid: int) -> np.ndarray:
+    """ The track ids of the flipped copy of the data, for flip augmentation.
+
+    Args:
+        ids: The data's track ids, negative where an agent is untracked, any shape int array
+        maxid: The data's largest track id
+
+    Returns:
+        ids, with each track's id moved past maxid, so that a track and its flipped copy have different ids, and
+        untracked agents still untracked (offsetting those too would give them the id maxid, a real track's)
+    """
+    return np.where(ids >= 0, ids + maxid + 1, ids)
+
+
 def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_noise_params=None, keypointnames=None,
                          debug=False, n_frames_per_video=None, max_n_videos=None):
     # load data
@@ -468,6 +482,8 @@ def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_n
         data['isstart'] = data['isstart'][keepidx,:]
         data['isdata'] = data['isdata'][keepidx,:]    
         data['useoutputmask'] = data['useoutputmask'][keepidx,:]
+        if 'arenabounds' in data:
+            data['arenabounds'] = data['arenabounds'][keepidx,:]
     if DOTIME:
         LOG.info(f"data condensing took {toc(start_time):.2f} seconds")
 
@@ -492,7 +508,7 @@ def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_n
         data['videoidx'] = np.tile(data['videoidx'],(2,1))
         data['videoidx'][T:] += maxvideoidx + 1
         data['ids'] = np.tile(data['ids'],(2,1))
-        data['ids'][T:]+= maxid + 1
+        data['ids'][T:] = flipped_track_ids(data['ids'][T:], maxid)
         data['frames'] = np.tile(data['frames'],(2,1))
         data['X'] = np.tile(data['X'],(1,1,2,1))
         flip_agents(data['X'], keypointnames, inplace=True, t0=T)
@@ -500,6 +516,8 @@ def load_and_filter_data(infile, config, compute_scale_per_agent=None, compute_n
         data['isdata'] = np.tile(data['isdata'], (2, 1))
         data['isstart'] = np.tile(data['isstart'], (2, 1))
         data['useoutputmask'] = np.tile(data['useoutputmask'], (2, 1))
+        if 'arenabounds' in data:
+            data['arenabounds'] = np.concatenate([data['arenabounds'], flip_arena_bounds(data['arenabounds'])])
         nframespost = np.count_nonzero(data['isdata']&data['useoutputmask'])
         nidspost = len(np.unique(data['ids'][data['isdata']&data['useoutputmask']]))
         LOG.info(f"After flip augmentation nids {nidspre} -> {nidspost}, nframes {nframespre} -> {nframespost}")
