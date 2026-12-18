@@ -248,13 +248,13 @@ def test_short_gaps_are_filled():
     expected = np.isnan(x)
     expected[3:3 + n] = False
     filled = x.copy()
-    assert convert_mabe22.fill_short_gaps_bang(filled) == n
+    assert convert_mabe22.fill_short_gaps(filled) == n
     assert np.array_equal(np.isnan(filled), expected)
     assert np.allclose(filled[3:3 + n, 0], np.arange(3, 3 + n))
     jump = np.zeros((10, 2))
     jump[5:] = convert_mabe22.MAX_STEP_PX + 1
     jump[4] = np.nan
-    assert convert_mabe22.fill_short_gaps_bang(jump) == 0
+    assert convert_mabe22.fill_short_gaps(jump) == 0
 
 
 def test_clean_sequence_tracks():
