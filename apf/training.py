@@ -75,10 +75,11 @@ def init_optimizer(num_training_steps: int, model: TransformerModel, optimizer_a
     lr_scheduler = WarmupLinearLR(optimizer, num_warmup_steps, num_training_steps)
     return optimizer, lr_scheduler
 
-def scale_learning_rate_bang_bang(optimizer: torch.optim.Optimizer, lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
-                                  factor: float) -> None:
+def scale_learning_rate(optimizer: torch.optim.Optimizer, lr_scheduler: torch.optim.lr_scheduler.LRScheduler,
+                        factor: float) -> None:
     """ Multiplies the learning rate of every optimizer param group by factor, now and for the rest of the
-    schedule, e.g. after restoring them from a checkpoint trained with a different GPU count. """
+    schedule, e.g. after restoring them from a checkpoint trained with a different GPU count.  Modifies optimizer
+    and lr_scheduler in place. """
     for group in optimizer.param_groups:
         group['lr'] *= factor
         if 'initial_lr' in group:
@@ -145,9 +146,11 @@ def train(
     other processes: model must be on this process's GPU, and the dataloaders should sample with
     apf.distributed.ShardedSampler, so each process gets its share of each epoch.  Each training step's
     gradients are averaged over the processes, so the effective batch size is the processes' batch sizes
-    summed.  Losses are summed over all the processes' batches.  Only rank 0 calls the hooks, saves models, and
-    returns the best model; the other ranks return model as best_model.  Outside of run_on_gpus, trains in this
-    process alone, as before.
+    summed.  Losses are summed over all the processes' batches.  Each process has a unique 'rank', r, which is an
+    integer on [0,n), n the number of GPUs in use.  The process with rank r is defined to be the process using
+    GPU r.  The rank-0 process is the one tasked with doing things that should only be done by one process.  This
+    includes calling the hooks, saving models, and returning the best model; the other ranks return model as
+    best_model.  Outside of run_on_gpus, trains in this process alone, as before.
 
     Returns:
         model: Model after training on all epochs
@@ -162,9 +165,12 @@ def train(
     if not isinstance(val_epoch, int) or isinstance(val_epoch, bool) or val_epoch < 1:
         raise ValueError(f'val_epoch must be an integer >= 1, but is {val_epoch}')
 
-    # training forward passes go through DDP, which averages the gradients over the processes in backward().
-    # Validation uses model, since DDP syncs the batch norm buffers in some forward passes, and the processes
-    # can have different numbers of validation batches.
+    # train_model is used only for the training forward passes, and to set training mode.  They go through DDP,
+    # which averages the gradients over the processes in backward().  model is used for everything else:
+    # validation, the hooks, gradient clipping, saving, and the return values.  Validation uses model, since DDP
+    # syncs the batch norm buffers in some forward passes, and the processes can have different numbers of
+    # validation batches.  The rest use it because the DDP wrapper lacks the model's own attributes and methods,
+    # and its state dict keys are prefixed with 'module.'.  On one GPU, train_model is model.
     if dist.is_initialized():
         train_model = DistributedDataParallel(model, device_ids=[device.index])
     else:

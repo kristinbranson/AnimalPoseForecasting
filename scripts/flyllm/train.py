@@ -39,7 +39,7 @@ from torch.utils.data import DataLoader
 
 import apf.distributed as distributed
 import apf.utils as utils
-from apf.training import scale_learning_rate_bang_bang, train
+from apf.training import scale_learning_rate, train
 from flyllm.plotting import initialize_debug_plots, initialize_loss_plots, update_debug_plots, update_loss_plots
 from flyllm.prepare import _dataloader_worker_args, init_flyllm, init_model
 
@@ -111,7 +111,7 @@ def train_on_gpu(device: torch.device, res: dict, restartmodelfile_maybe: str | 
         if lr_scale != 1:
             LOG.info(f'{restartmodelfile} was trained on {saved_gpu_count} GPU(s), with {saved_lr_gpu_scaling} '
                      f'learning rate scaling, so scaling its learning rate by {lr_scale:.3g}')
-            scale_learning_rate_bang_bang(res['optimizer'], res['lr_scheduler'], lr_scale)
+            scale_learning_rate(res['optimizer'], res['lr_scheduler'], lr_scale)
     # saved with the models, via model.config
     config['train_gpu_count'] = gpu_count
     model = res['model']
