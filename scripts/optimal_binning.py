@@ -1,12 +1,14 @@
 """
 Find optimal bin edges for the discretized outputs of a config, as notebooks/flyllm_optimal_binning.py does, but as
-a script that runs headless.  Run it as python -m scripts.flyllm.optimal_binning.
+a script that runs headless.  Run it as python -m scripts.optimal_binning.  Works for any animal
+(flyllm/animals.py).
 
 Unlike the notebook, uses the config's own categories (the notebook overrides them to ['courtship']); pass
 --overrideconfig '{"categories": ["courtship"]}' to do as the notebook does.  Everything goes in <out dir>, with
-file names starting flyllm_binning_<model type>_<timestamp>:
+file names starting <animal>llm_binning_<model type>_<timestamp>, e.g. flyllm_binning_...:
     _percentiles.{png,pdf}: percentiles of each discretized feature's velocity
     _<feature index>_<feature name>_K<bin count>.{png,pdf}: each feature's bin widths, edges and transition matrix
+    _histograms.{png,pdf}: each feature's velocity histogram with the bin edges overlaid, and samples per bin
     _bininfo.npz: each feature's bin edges, transition matrix and log likelihood
     _bin_edges.txt: each feature's bin edges, as printed, to copy into config files
 
@@ -33,12 +35,11 @@ import numpy as np
 from matplotlib.ticker import SymmetricalLogLocator
 
 from apf.io import get_modeltype_str
-from experiments.flyllm import make_dataset
-from flyllm import optimal_binning
-from flyllm.config import featangle, posenames
+from flyllm import animals, optimal_binning
+from flyllm.animals import Animal
 from flyllm.prepare import init_config
 
-LOG = logging.getLogger('scripts.flyllm.optimal_binning')
+LOG = logging.getLogger('scripts.optimal_binning')
 
 
 def save_figure(fig, file_path_without_extension: str):
@@ -48,9 +49,10 @@ def save_figure(fig, file_path_without_extension: str):
     plt.close(fig)
 
 
-def plot_percentiles(config, velocity, isdata, useoutputmask):
+def plot_percentiles(animal: Animal, config, velocity, isdata, useoutputmask):
     """ Returns a figure of the percentiles of the velocity of each of config['discreteidx']'s features, positive
     and negative values separately, on log-log axes. """
+    featangle, posenames = animal.featangle, animal.posenames
     nfeat = len(config['discreteidx'])
     prcts = np.logspace(-5, 2, 100)
     prcts = np.vstack((100 - prcts, prcts)).T
@@ -86,9 +88,10 @@ def plot_percentiles(config, velocity, isdata, useoutputmask):
     return fig
 
 
-def optimize_bins(config, velocity, useoutputmask) -> list[dict]:
+def optimize_bins(animal: Animal, config, velocity, useoutputmask) -> list[dict]:
     """ Returns, for each of config['discreteidx']'s features, a dict of the optimal bin edges for its velocity,
     the transition matrix between the bins, and the log likelihood. """
+    posenames = animal.posenames
     K = config['discretize_nbins']
     allbininfo = []
     for idx, featidx in enumerate(config['discreteidx']):
@@ -132,9 +135,10 @@ def optimize_bins(config, velocity, useoutputmask) -> list[dict]:
     return allbininfo
 
 
-def plot_bininfo(bininfo: dict):
+def plot_bininfo(animal: Animal, bininfo: dict):
     """ Returns a figure of one feature's bin widths vs. index and center, edges vs. index, and transition
     matrix, from bininfo, one of optimize_bins's dicts. """
+    featangle = animal.featangle
     featidx = bininfo['featidx']
     edges = bininfo['edges']
     widths = np.diff(edges)
@@ -145,7 +149,7 @@ def plot_bininfo(bininfo: dict):
         bin_centers = bin_centers * 180 / np.pi
         units = 'deg/fr'
     else:
-        units = 'mm/fr'
+        units = f'{animal.length_unit}/fr'
 
     fig, ax = plt.subplots(4, 1, figsize=(10, 20))
     ax[0].plot(widths, '.')
@@ -173,6 +177,46 @@ def plot_bininfo(bininfo: dict):
     return fig
 
 
+def plot_histograms(animal: Animal, velocity, isdata, useoutputmask, allbininfo: list[dict]):
+    """ Returns a figure with, for each of allbininfo's features, a histogram of its velocity with the optimized
+    bin edges overlaid, and the number of samples in each optimized bin.  Counts are on log axes, so the tails
+    show.  Uses the same samples as plot_percentiles. """
+    featangle, length_unit = animal.featangle, animal.length_unit
+    nfeat = len(allbininfo)
+    fig, ax = plt.subplots(nfeat, 2, figsize=(6 * 2, 4 * nfeat), squeeze=False)
+    for idx, bininfo in enumerate(allbininfo):
+        featidx = bininfo['featidx']
+        feature_data = velocity.array[..., featidx].copy()
+        feature_data = feature_data[(isdata & useoutputmask).T & ~np.isnan(feature_data)]
+        edges = bininfo['edges']
+        # every sample falls in some bin, as when discretizing: the end bins take the values beyond the edges
+        bin_counts = np.bincount(np.clip(np.searchsorted(edges, feature_data, side='right') - 1, 0, len(edges) - 2),
+                                 minlength=len(edges) - 1)
+        if featangle[featidx]:
+            feature_data = feature_data * 180 / np.pi
+            edges = edges * 180 / np.pi
+            units = 'deg/fr'
+        else:
+            units = f'{length_unit}/fr'
+
+        ax[idx, 0].hist(feature_data, bins=500, log=True)
+        # so histogram bins with one sample show
+        ax[idx, 0].set_ylim(bottom=.5)
+        for edge in edges:
+            ax[idx, 0].axvline(edge, color='r', lw=.5, alpha=.5)
+        ax[idx, 0].set_xlabel(f'{bininfo["posename"]} velocity ({units})')
+        ax[idx, 0].set_ylabel('Samples per histogram bin')
+        ax[idx, 0].set_title(f'Feature {featidx}: {len(feature_data):,} samples, optimized edges in red')
+
+        ax[idx, 1].bar(np.arange(len(bin_counts)), bin_counts, log=True)
+        ax[idx, 1].set_ylim(bottom=.5)
+        ax[idx, 1].set_xlabel('Optimized bin index')
+        ax[idx, 1].set_ylabel('Samples per optimized bin')
+        ax[idx, 1].set_title(f'Feature {featidx}: {np.count_nonzero(bin_counts == 0)} empty bins')
+    fig.tight_layout()
+    return fig
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('configfile', help='config file name')
@@ -194,22 +238,28 @@ def main():
     overrideconfig = {'device': 'cpu', **args.overrideconfig}
 
     config = init_config(configfile=config_file_path, overrideconfig=overrideconfig)['config']
+    animal = animals.config_animal(config)
+    # some animals' make_dataset returns an extra-data dict after these
     _, _, _, _, velocity, _, _, isdata, _, useoutputmask, _, _ = \
-        make_dataset(config, 'intrainfile', return_all=True, debug=args.debug_uselessdata)
+        animal.make_dataset(config, 'intrainfile', return_all=True, debug=args.debug_uselessdata)[:12]
     # a fresh config, as the notebook does, in case making the dataset changed it
     config = init_config(configfile=config_file_path, overrideconfig=overrideconfig)['config']
 
     timestamp = time.strftime('%Y%m%dT%H%M%S')
-    out_file_path_prefix = os.path.join(out_dir_path, f'flyllm_binning_{get_modeltype_str(config)}_{timestamp}')
+    out_file_path_prefix = os.path.join(out_dir_path,
+                                        f'{animal.name}llm_binning_{get_modeltype_str(config)}_{timestamp}')
     LOG.info(f'Output file names start with {out_file_path_prefix}')
 
-    save_figure(plot_percentiles(config, velocity, isdata, useoutputmask), f'{out_file_path_prefix}_percentiles')
+    save_figure(plot_percentiles(animal, config, velocity, isdata, useoutputmask),
+                f'{out_file_path_prefix}_percentiles')
 
-    allbininfo = optimize_bins(config, velocity, useoutputmask)
+    allbininfo = optimize_bins(animal, config, velocity, useoutputmask)
     K = config['discretize_nbins']
     for bininfo in allbininfo:
-        save_figure(plot_bininfo(bininfo),
+        save_figure(plot_bininfo(animal, bininfo),
                     f'{out_file_path_prefix}_{bininfo["featidx"]}_{bininfo["posename"]}_K{K}')
+    save_figure(plot_histograms(animal, velocity, isdata, useoutputmask, allbininfo),
+                f'{out_file_path_prefix}_histograms')
 
     bininfo_file_path = f'{out_file_path_prefix}_bininfo.npz'
     LOG.info(f'Saving binning info to {bininfo_file_path}')
