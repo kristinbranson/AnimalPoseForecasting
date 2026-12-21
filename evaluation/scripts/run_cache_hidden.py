@@ -53,13 +53,15 @@ def main(argv=None):
     p.add_argument('--no_causal_mask', action='store_true',
                    help="full attention within each window, as the paper's caching script did (for comparison only; "
                         "not how the model ran in training)")
+    p.add_argument('--include_short_context', action='store_true',
+                   help="also cache the frames with fewer than contextl - 1 earlier frames in their session")
     args = p.parse_args(argv)
     cache_hidden_states(
         args.config_path, args.model_path, args.hidden_cache_dir, args.layers, args.data,
         batch_size=args.batch_size, unit_rows=args.unit_rows, num_workers=args.num_workers, n_gpus=args.n_gpus,
         autocast=args.autocast, augment_flip=None if args.augment_flip == 'config' else args.augment_flip == 'on',
         dataset_cache_dir=args.dataset_cache_dir, max_rows=args.max_rows, overwrite=args.overwrite,
-        causal_mask=not args.no_causal_mask)
+        causal_mask=not args.no_causal_mask, include_short_context=args.include_short_context)
 
 
 if __name__ == '__main__':

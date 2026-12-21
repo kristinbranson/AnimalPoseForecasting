@@ -1,0 +1,50 @@
+{
+  "description": "The coordinate search over the embedding settings of mouse_neck_epoch200: its values, starts and limits, its results directory, and how its jobs run.",
+  "run": "run_mouse_neck_epoch200.json",
+  "search_dir": "coordinate_search",
+  "values": {
+    "layer": [3, 4, 5, 6, 7, 8, 9],
+    "bank": ["win1", "win7", "win15", "win1_seqbumps75",
+             "win1_clipmean", "win7_clipmean", "win15_clipmean", "win1_seqbumps75_clipmean"],
+    "F": [0, 0.5, 1, 2],
+    "W": [0, 0.5, 1, 2],
+    "S": [0, 0.5, 1, 2],
+    "M": [0, 0.5, 1, 2],
+    "per animal": [0],
+    "lambda": [0, 0.25, 0.5, 0.75, 0.9],
+    "group weight": [0.5],
+    "window half": [75],
+    "clip series step": [50]
+  },
+  "starts": {
+    "A": {"layer": 6, "bank": "win1_seqbumps75_clipmean", "per animal": 0, "lambda": 0.5,
+          "F": 1, "W": 1, "S": 1, "M": 1, "group weight": 0.5,
+          "window half": 75, "clip series step": 50},
+    "B": {"layer": 4, "bank": "win15", "per animal": 0, "lambda": 0,
+          "F": 1, "W": 1, "S": 1, "M": 1, "group weight": 0.5,
+          "window half": 75, "clip series step": 50},
+    "C": {"layer": 8, "bank": "win1_clipmean", "per animal": 0, "lambda": 0.9,
+          "F": 1, "W": 1, "S": 1, "M": 1, "group weight": 0.5,
+          "window half": 75, "clip series step": 50}
+  },
+  "margin": 0.005,
+  "max_cycles": 6,
+  "max_attempts": 2,
+  "max_fits": 400,
+  "job_time_limits_minutes": {"fit computing statistics": 240, "fit": 90, "test2": 60},
+  "runners": {
+    "lsf": {
+      "log_dir": "logs",
+      "launcher": ["/groups/branson/home/eyjolfsdottire/mambaforge/envs/transformer/bin/python", "-m"],
+      "queues": ["gpu_a100", "gpu_h100"],
+      "slots": 8,
+      "login_host": "login1"
+    },
+    "local": {
+      "log_dir": "coordinate_search/local_logs",
+      "launcher": ["python", "-m"],
+      "gpus": [0],
+      "state_dir": "coordinate_search/local_jobs"
+    }
+  }
+}
